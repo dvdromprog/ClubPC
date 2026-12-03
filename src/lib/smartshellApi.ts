@@ -1,0 +1,1047 @@
+import type {
+  AccountMode,
+  AuthSession,
+  BookingRecord,
+  ClientRecord,
+  EndpointKey,
+  GoodItem,
+  HostDetail,
+  HostEventItem,
+  HostGroup,
+  HostOverview,
+  LocalHardwareTelemetry,
+  ServiceItem,
+} from '../types/smartshell';
+
+export interface GraphQLResponse<T> {
+  data?: T;
+  errors?: Array<{message?: string; extensions?: unknown}>;
+}
+
+export async function loginSmartShell(params: {
+  login: string;
+  password: string;
+  companyId?: string;
+  endpointKey: EndpointKey;
+  accountMode: AccountMode;
+}): Promise<AuthSession> {
+  const response = await fetch('/api/smartshell/login', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify(params),
+  });
+
+  const payload = (await response.json()) as {
+    access_token?: string;
+    refresh_token?: string | null;
+    expires_in?: number;
+    accountMode?: AccountMode;
+    error?: string;
+  };
+
+  if (!response.ok || !payload.access_token) {
+    throw new Error(payload.error || 'Не удалось выполнить вход в SmartShell.');
+  }
+
+  return {
+    accessToken: payload.access_token,
+    refreshToken: payload.refresh_token ?? null,
+    expiresAt: Date.now() + (payload.expires_in ?? 86400) * 1000,
+    endpointKey: params.endpointKey,
+    accountMode: payload.accountMode ?? params.accountMode,
+    loginName: params.login.trim(),
+    companyId: params.companyId?.trim() || undefined,
+  };
+}
+
+export async function createHandoffFromSession(
+  session: AuthSession,
+  count = 1
+): Promise<{handoffCode: string; handoffCodes: string[]; expiresInSeconds: number}> {
+  const safeCount = Number.isInteger(count) ? Math.min(5, Math.max(1, count)) : 1;
+  const response = await fetch('/api/smartshell/handoff-from-session', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${session.accessToken}`,
+    },
+    body: JSON.stringify({
+      accountMode: session.accountMode,
+      loginName: session.loginName,
+      companyId: session.companyId,
+      count: safeCount,
+    }),
+  });
+  const payload = (await response.json()) as {
+    handoffCode?: string;
+    handoffCodes?: string[];
+    expiresInSeconds?: number;
+    error?: string;
+  };
+  const codes = Array.isArray(payload.handoffCodes) && payload.handoffCodes.length > 0
+    ? payload.handoffCodes
+    : payload.handoffCode
+      ? [payload.handoffCode]
+      : [];
+  if (!response.ok || codes.length === 0) {
+    throw new Error(payload.error || 'Не удалось создать одноразовую ссылку входа.');
+  }
+  return {
+    handoffCode: codes[0],
+    handoffCodes: codes,
+    expiresInSeconds: payload.expiresInSeconds ?? 60,
+  };
+}
+
+export async function claimHandoffSession(code: string): Promise<AuthSession> {
+  const response = await fetch('/api/smartshell/handoff/claim', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({code}),
+  });
+  const payload = (await response.json()) as {
+    access_token?: string;
+    refresh_token?: string | null;
+    expires_in?: number;
+    accountMode?: AccountMode;
+    loginName?: string;
+    companyId?: string;
+    endpointKey?: EndpointKey;
+    error?: string;
+  };
+  if (!response.ok || !payload.access_token) {
+    throw new Error(payload.error || 'Не удалось выполнить автоматический вход по одноразовому коду.');
+  }
+  return {
+    accessToken: payload.access_token,
+    refreshToken: payload.refresh_token ?? null,
+    expiresAt: Date.now() + (payload.expires_in ?? 86400) * 1000,
+    endpointKey: payload.endpointKey ?? 'billing',
+    accountMode: payload.accountMode ?? 'staff',
+    loginName: payload.loginName || 'SmartShell',
+    companyId: payload.companyId || undefined,
+  };
+}
+
+export async function executeGraphQL<T = Record<string, unknown>>(params: {
+  token: string;
+  endpointKey: EndpointKey;
+  query: string;
+  variables?: Record<string, unknown>;
+}): Promise<GraphQLResponse<T>> {
+  const response = await fetch('/api/smartshell/graphql', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${params.token}`,
+    },
+    body: JSON.stringify({
+      query: params.query,
+      variables: params.variables,
+      endpointKey: params.endpointKey,
+    }),
+  });
+
+  const result = (await response.json()) as GraphQLResponse<T> & {error?: string};
+  if (!response.ok && result.error) {
+    throw new Error(result.error);
+  }
+  return result;
+}
+
+function getFirstErrorMessage(result: GraphQLResponse<unknown>): string | null {
+  if (result.errors && result.errors.length > 0) {
+    return result.errors[0]?.message || 'Ошибка выполнения GraphQL-запроса.';
+  }
+  return null;
+}
+
+export async function fetchHostsOverview(
+  token: string,
+  endpointKey: EndpointKey
+): Promise<HostOverview[]> {
+  const query = `
+    query hostsOverview {
+      hostsOverview {
+        id
+        group_id
+        type_id
+        alias
+        coord_x
+        coord_y
+        position
+        in_service
+        online
+        locked
+        ip_addr
+        mac_addr
+        dns_name
+        comment
+        device_has_changed
+        admin_called_at
+        shell_mode
+        info {
+          processor
+          ram
+          video
+          disc
+          shell_version
+        }
+        counters {
+          cpu_temp
+          disk_temp
+          active_window
+          disk_status {
+            letter
+            total
+            used
+          }
+        }
+        user {
+          id
+          nickname
+          login
+        }
+        client_sessions {
+          id
+          duration
+          elapsed
+          time_left
+          started_at
+          finished_at
+          postpaid
+          total_cost
+        }
+      }
+    }
+  `;
+
+  const res = await executeGraphQL<{hostsOverview?: HostOverview[]}>({
+    token,
+    endpointKey,
+    query,
+  });
+
+  const err = getFirstErrorMessage(res);
+  if (err) {
+    throw new Error(err);
+  }
+
+  return res.data?.hostsOverview ?? [];
+}
+
+export async function fetchHostGroups(
+  token: string,
+  endpointKey: EndpointKey
+): Promise<HostGroup[]> {
+  const query = `query hostGroups { hostGroups { id title } }`;
+  const res = await executeGraphQL<{hostGroups?: HostGroup[]}>({
+    token,
+    endpointKey,
+    query,
+  });
+  if (!res.errors?.length && Array.isArray(res.data?.hostGroups)) {
+    return res.data.hostGroups;
+  }
+  return [];
+}
+
+export async function fetchBookings(
+  token: string,
+  endpointKey: EndpointKey
+): Promise<BookingRecord[]> {
+  const query = `
+    query getBookings {
+      getBookings(first: 50, page: 1) {
+        data {
+          id
+          hosts
+          from
+          to
+          status
+          startsIn
+          group
+          client {
+            id
+            nickname
+            login
+          }
+        }
+      }
+    }
+  `;
+
+  const res = await executeGraphQL<{getBookings?: {data?: BookingRecord[]}}>({
+    token,
+    endpointKey,
+    query,
+  });
+
+  const err = getFirstErrorMessage(res);
+  if (err) {
+    throw new Error(err);
+  }
+
+  return res.data?.getBookings?.data ?? [];
+}
+
+export async function fetchClientBookings(
+  token: string,
+  endpointKey: EndpointKey
+): Promise<BookingRecord[]> {
+  const query = `
+    query clientBookings {
+      clientBookings {
+        id
+        hosts
+        from
+        to
+        status
+        startsIn
+        group
+      }
+    }
+  `;
+
+  const res = await executeGraphQL<{clientBookings?: BookingRecord[]}>({
+    token,
+    endpointKey,
+    query,
+  });
+
+  const err = getFirstErrorMessage(res);
+  if (err) {
+    throw new Error(err);
+  }
+
+  return res.data?.clientBookings ?? [];
+}
+
+export async function fetchClientMe(
+  token: string,
+  endpointKey: EndpointKey
+): Promise<ClientRecord | null> {
+  const query = `
+    query clientMe {
+      clientMe {
+        id
+        uuid
+        login
+        nickname
+        phone
+        first_name
+        last_name
+        deposit
+        bonus
+        total_hours
+        group {
+          title
+        }
+      }
+    }
+  `;
+
+  const res = await executeGraphQL<{clientMe?: ClientRecord | null}>({
+    token,
+    endpointKey,
+    query,
+  });
+
+  const err = getFirstErrorMessage(res);
+  if (err) {
+    throw new Error(err);
+  }
+
+  return res.data?.clientMe ?? null;
+}
+
+export async function createClubBooking(params: {
+  token: string;
+  endpointKey: EndpointKey;
+  hosts: number[];
+  client: number;
+  from: string;
+  to: string;
+}): Promise<BookingRecord> {
+  const mutation = `
+    mutation createBooking {
+      createBooking(input: {
+        hosts: [${params.hosts.join(', ')}]
+        client: ${params.client}
+        from: ${JSON.stringify(params.from)}
+        to: ${JSON.stringify(params.to)}
+      }) {
+        id
+        hosts
+        client {
+          id
+          nickname
+        }
+        from
+        to
+        status
+        startsIn
+        group
+      }
+    }
+  `;
+
+  const res = await executeGraphQL<{createBooking?: BookingRecord}>({
+    token: params.token,
+    endpointKey: params.endpointKey,
+    query: mutation,
+  });
+
+  const err = getFirstErrorMessage(res);
+  if (err) {
+    throw new Error(err);
+  }
+  if (!res.data?.createBooking) {
+    throw new Error('Бронирование не было создано.');
+  }
+  return res.data.createBooking;
+}
+
+export async function startHostSession(params: {
+  token: string;
+  endpointKey: EndpointKey;
+  userId: number;
+  hostId: number;
+  postPaid: boolean;
+}): Promise<{id?: number; duration?: number; client?: {id?: number; nickname?: string | null} | null}> {
+  const mutation = `
+    mutation startClientSession {
+      startClientSession(input: {
+        user_id: ${params.userId}
+        host_id: ${params.hostId}
+        post_paid: ${params.postPaid}
+      }) {
+        id
+        duration
+        client {
+          id
+          nickname
+        }
+      }
+    }
+  `;
+
+  const res = await executeGraphQL<{
+    startClientSession?: {
+      id?: number;
+      duration?: number;
+      client?: {id?: number; nickname?: string | null} | null;
+    };
+  }>({
+    token: params.token,
+    endpointKey: params.endpointKey,
+    query: mutation,
+  });
+
+  const err = getFirstErrorMessage(res);
+  if (err) {
+    throw new Error(err);
+  }
+  if (!res.data?.startClientSession) {
+    throw new Error('Не удалось запустить клиентскую сессию.');
+  }
+  return res.data.startClientSession;
+}
+
+export async function fetchUserByUuid(
+  token: string,
+  endpointKey: EndpointKey,
+  uuid: string
+): Promise<ClientRecord | null> {
+  const query = `
+    query user {
+      user(uuid: ${JSON.stringify(uuid.trim())}) {
+        id
+        uuid
+        login
+        nickname
+        phone
+        first_name
+        last_name
+        deposit
+        bonus
+        total_hours
+        group {
+          title
+        }
+      }
+    }
+  `;
+
+  const res = await executeGraphQL<{user?: ClientRecord | null}>({
+    token,
+    endpointKey,
+    query,
+  });
+
+  const err = getFirstErrorMessage(res);
+  if (err) {
+    throw new Error(err);
+  }
+  return res.data?.user ?? null;
+}
+
+export async function setClientDeposit(params: {
+  token: string;
+  endpointKey: EndpointKey;
+  clientUuid: string;
+  value: number;
+}): Promise<ClientRecord> {
+  const mutation = `
+    mutation setDeposit {
+      setDeposit(input: {
+        client_uuid: ${JSON.stringify(params.clientUuid.trim())}
+        value: ${params.value}
+      }) {
+        id
+        login
+        nickname
+      }
+    }
+  `;
+
+  const res = await executeGraphQL<{setDeposit?: ClientRecord}>({
+    token: params.token,
+    endpointKey: params.endpointKey,
+    query: mutation,
+  });
+
+  const err = getFirstErrorMessage(res);
+  if (err) {
+    throw new Error(err);
+  }
+  if (!res.data?.setDeposit) {
+    throw new Error('Не удалось обновить баланс клиента.');
+  }
+  return res.data.setDeposit;
+}
+
+export async function fetchGoods(token: string, endpointKey: EndpointKey): Promise<GoodItem[]> {
+  const query = `
+    query goods {
+      goods {
+        id
+        title
+        cost
+        amount
+      }
+    }
+  `;
+  const res = await executeGraphQL<{goods?: GoodItem[]}>({token, endpointKey, query});
+  const err = getFirstErrorMessage(res);
+  if (err) {
+    throw new Error(err);
+  }
+  return res.data?.goods ?? [];
+}
+
+export async function fetchServices(token: string, endpointKey: EndpointKey): Promise<ServiceItem[]> {
+  const query = `
+    query services {
+      services {
+        id
+        title
+        cost
+      }
+    }
+  `;
+  const res = await executeGraphQL<{services?: ServiceItem[]}>({token, endpointKey, query});
+  const err = getFirstErrorMessage(res);
+  if (err) {
+    throw new Error(err);
+  }
+  return res.data?.services ?? [];
+}
+
+export async function fetchHostCommandTemplates(
+  token: string,
+  endpointKey: EndpointKey
+): Promise<Array<{id: number; title: string; path: string; arguments?: string | null}>> {
+  const query = `
+    query hostCommandTemplates {
+      hostCommandTemplates {
+        id
+        title
+        path
+        arguments
+      }
+    }
+  `;
+  const res = await executeGraphQL<{
+    hostCommandTemplates?: Array<{id: number; title: string; path: string; arguments?: string | null}>;
+  }>({token, endpointKey, query});
+  if (res.errors?.length) {
+    return [];
+  }
+  return res.data?.hostCommandTemplates ?? [];
+}
+
+export async function sendHostPenalty(params: {
+  token: string;
+  endpointKey: EndpointKey;
+  hostId: number;
+  seconds: number;
+}): Promise<{id: number; alias?: string | null; locked?: boolean}> {
+  const mutation = `
+    mutation penaltyHost {
+      penaltyHost(input: {
+        host_id: ${params.hostId}
+        seconds: ${params.seconds}
+      }) {
+        id
+        alias
+        locked
+      }
+    }
+  `;
+  const res = await executeGraphQL<{
+    penaltyHost?: {id: number; alias?: string | null; locked?: boolean};
+  }>({
+    token: params.token,
+    endpointKey: params.endpointKey,
+    query: mutation,
+  });
+  const err = getFirstErrorMessage(res);
+  if (err) {
+    throw new Error(err);
+  }
+  if (!res.data?.penaltyHost) {
+    throw new Error('Не удалось применить штраф к станции.');
+  }
+  return res.data.penaltyHost;
+}
+
+export async function sendHostsCommand(params: {
+  token: string;
+  endpointKey: EndpointKey;
+  hostIds: number[];
+  action:
+    | 'SHUTDOWN'
+    | 'REBOOT'
+    | 'ALLOW_ADMIN_MODE'
+    | 'DISABLE_SHELL'
+    | 'SHOW_MESSAGE'
+    | 'LOGOFF'
+    | 'RUN'
+    | 'SEND_LOGS';
+  param?: string;
+}): Promise<number> {
+  const paramPart =
+    params.param !== undefined && params.param.trim().length > 0
+      ? `, param: ${JSON.stringify(params.param.trim())}`
+      : '';
+  const mutation = `
+    mutation createCommands {
+      createCommands(input: {
+        host_ids: [${params.hostIds.join(', ')}]
+        action: ${params.action}${paramPart}
+      }) {
+        commands {
+          id
+          action
+          status
+        }
+      }
+    }
+  `;
+  const res = await executeGraphQL<{
+    createCommands?: {commands?: Array<{id: number; action: string; status: string}>};
+  }>({
+    token: params.token,
+    endpointKey: params.endpointKey,
+    query: mutation,
+  });
+  const err = getFirstErrorMessage(res);
+  if (err) {
+    throw new Error(err);
+  }
+  return res.data?.createCommands?.commands?.length ?? params.hostIds.length;
+}
+
+export async function setHostServiceMode(params: {
+  token: string;
+  endpointKey: EndpointKey;
+  hostId: number;
+  value: boolean;
+}): Promise<{id: number; in_service?: boolean}> {
+  const mutation = `
+    mutation setHostServiceMode {
+      setHostServiceMode(id: ${params.hostId}, input: { value: ${params.value} }) {
+        id
+        in_service
+      }
+    }
+  `;
+  const res = await executeGraphQL<{
+    setHostServiceMode?: {id: number; in_service?: boolean};
+  }>({
+    token: params.token,
+    endpointKey: params.endpointKey,
+    query: mutation,
+  });
+  const err = getFirstErrorMessage(res);
+  if (err) {
+    throw new Error(err);
+  }
+  if (!res.data?.setHostServiceMode) {
+    throw new Error('Не удалось переключить режим обслуживания.');
+  }
+  return res.data.setHostServiceMode;
+}
+
+export async function sendWakeHosts(params: {
+  token: string;
+  endpointKey: EndpointKey;
+  hostIds: number[];
+}): Promise<boolean> {
+  const validIds = params.hostIds.filter((id) => Number.isInteger(id) && id > 0);
+  if (validIds.length === 0) {
+    throw new Error('Не выбраны корректные ID станций для включения.');
+  }
+
+  const isSingle = validIds.length === 1;
+  const query = isSingle
+    ? `mutation sendWakePacket($input: SendWakePacketInput!) {
+        sendWakePacket(input: $input)
+      }`
+    : `mutation sendWakePackets($input: SendWakePacketsInput!) {
+        sendWakePackets(input: $input)
+      }`;
+
+  const variables = isSingle
+    ? {input: {host_id: validIds[0]}}
+    : {input: {host_ids: validIds}};
+
+  const res = await executeGraphQL<{
+    sendWakePacket?: boolean;
+    sendWakePackets?: boolean;
+  }>({
+    token: params.token,
+    endpointKey: params.endpointKey,
+    query,
+    variables,
+  });
+
+  const err = getFirstErrorMessage(res);
+  if (err) {
+    throw new Error(err);
+  }
+
+  const ok = isSingle ? res.data?.sendWakePacket : res.data?.sendWakePackets;
+  if (ok === false) {
+    throw new Error('SmartShell отклонил отправку Wake-on-LAN пакета.');
+  }
+  return Boolean(ok ?? true);
+}
+
+export async function fetchHostDetails(
+  token: string,
+  endpointKey: EndpointKey,
+  hostId: number
+): Promise<HostDetail | null> {
+  if (!Number.isInteger(hostId) || hostId <= 0) {
+    throw new Error('Некорректный ID станции.');
+  }
+  const query = `
+    query hostDetails($id: Int!) {
+      host(id: $id) {
+        id
+        group_id
+        position
+        alias
+        comment
+        mac_addr
+        ip_addr
+        dns_name
+        coord_x
+        coord_y
+        in_service
+        online
+        last_online
+        locked
+        shell_mode
+        device_has_changed
+        admin_called_at
+        info {
+          processor
+          ram
+          video
+          disc
+          shell_version
+        }
+        counters {
+          cpu_temp
+          disk_temp
+          active_window
+          disk_status {
+            letter
+            total
+            used
+          }
+        }
+        client_sessions {
+          id
+          duration
+          elapsed
+          time_left
+          started_at
+          finished_at
+          postpaid
+          total_cost
+        }
+      }
+    }
+  `;
+  const res = await executeGraphQL<{host?: HostDetail | null}>({
+    token,
+    endpointKey,
+    query,
+    variables: {id: hostId},
+  });
+  const err = getFirstErrorMessage(res);
+  if (err) {
+    throw new Error(err);
+  }
+  return res.data?.host ?? null;
+}
+
+export async function fetchHostEvents(
+  token: string,
+  endpointKey: EndpointKey,
+  hostId: number
+): Promise<HostEventItem[]> {
+  const query = `
+    query eventList {
+      eventList(first: 40, page: 1) {
+        data {
+          id
+          type
+          created_at
+          description
+          initiator {
+            id
+            nickname
+            login
+          }
+          initiatorHost {
+            id
+            alias
+          }
+        }
+      }
+    }
+  `;
+  const res = await executeGraphQL<{eventList?: {data?: HostEventItem[]}}>({
+    token,
+    endpointKey,
+    query,
+  });
+  if (res.errors?.length) {
+    return [];
+  }
+  const items = res.data?.eventList?.data ?? [];
+  return items.filter((ev) => ev.initiatorHost?.id === hostId).slice(0, 15);
+}
+
+export async function stopHostClientSession(params: {
+  token: string;
+  endpointKey: EndpointKey;
+  sessionId: number;
+}): Promise<boolean> {
+  if (!Number.isInteger(params.sessionId) || params.sessionId <= 0) {
+    throw new Error('Некорректный ID сессии.');
+  }
+  const mutation = `
+    mutation stopClientSession($id: Int!) {
+      stopClientSession(id: $id) {
+        id
+        status
+      }
+    }
+  `;
+  const res = await executeGraphQL<{stopClientSession?: {id: number; status?: string}}>({
+    token: params.token,
+    endpointKey: params.endpointKey,
+    query: mutation,
+    variables: {id: params.sessionId},
+  });
+  const err = getFirstErrorMessage(res);
+  if (err) {
+    throw new Error(err);
+  }
+  return Boolean(res.data?.stopClientSession?.id);
+}
+
+export async function moveClientSessionHost(params: {
+  token: string;
+  endpointKey: EndpointKey;
+  sessionId: number;
+  targetHostId: number;
+}): Promise<boolean> {
+  if (!Number.isInteger(params.sessionId) || params.sessionId <= 0) {
+    throw new Error('Некорректный ID сессии.');
+  }
+  if (!Number.isInteger(params.targetHostId) || params.targetHostId <= 0) {
+    throw new Error('Выберите корректную целевую станцию.');
+  }
+  const mutation = `
+    mutation changeClientSessionHost($id: Int!, $input: ChangeClientSessionHostInput!) {
+      changeClientSessionHost(id: $id, input: $input) {
+        id
+        status
+      }
+    }
+  `;
+  const res = await executeGraphQL<{changeClientSessionHost?: {id: number; status?: string}}>({
+    token: params.token,
+    endpointKey: params.endpointKey,
+    query: mutation,
+    variables: {id: params.sessionId, input: {host_id: params.targetHostId}},
+  });
+  const err = getFirstErrorMessage(res);
+  if (err) {
+    throw new Error(err);
+  }
+  return Boolean(res.data?.changeClientSessionHost?.id);
+}
+
+export async function fetchLocalTelemetry(token: string): Promise<LocalHardwareTelemetry[]> {
+  try {
+    const response = await fetch('/api/telemetry/hosts', {
+      headers: {
+        Authorization: `Bearer ${token}`,
+      },
+    });
+    if (!response.ok) return [];
+    const payload = (await response.json()) as {items?: LocalHardwareTelemetry[]};
+    return Array.isArray(payload.items) ? payload.items : [];
+  } catch {
+    return [];
+  }
+}
+
+export interface GraphQLTemplate {
+  id: string;
+  title: string;
+  kind: 'Query' | 'Mutation';
+  query: string;
+  variables: string;
+}
+
+export const GRAPHQL_TEMPLATES: GraphQLTemplate[] = [
+  {
+    id: 'hosts',
+    title: 'Обзор всех ПК (hostsOverview)',
+    kind: 'Query',
+    query: `query hostsOverview {
+  hostsOverview {
+    id
+    group_id
+    alias
+    position
+    coord_x
+    coord_y
+    in_service
+    online
+    user {
+      id
+      nickname
+    }
+  }
+}`,
+    variables: '{}',
+  },
+  {
+    id: 'bookings',
+    title: 'Бронирования (getBookings)',
+    kind: 'Query',
+    query: `query getBookings {
+  getBookings(first: 25, page: 1) {
+    data {
+      id
+      hosts
+      from
+      to
+      status
+      startsIn
+      client {
+        id
+        nickname
+      }
+    }
+  }
+}`,
+    variables: '{}',
+  },
+  {
+    id: 'goods',
+    title: 'Товары бара (goods)',
+    kind: 'Query',
+    query: `query goods {
+  goods {
+    id
+    title
+    cost
+    amount
+  }
+}`,
+    variables: '{}',
+  },
+  {
+    id: 'services',
+    title: 'Тарифы и услуги (services)',
+    kind: 'Query',
+    query: `query services {
+  services {
+    id
+    title
+    cost
+  }
+}`,
+    variables: '{}',
+  },
+  {
+    id: 'clientMe',
+    title: 'Мой профиль игрока (clientMe)',
+    kind: 'Query',
+    query: `query clientMe {
+  clientMe {
+    id
+    uuid
+    login
+    nickname
+    deposit
+    bonus
+    total_hours
+  }
+}`,
+    variables: '{}',
+  },
+  {
+    id: 'introspection',
+    title: 'Схема API (__schema)',
+    kind: 'Query',
+    query: `query IntrospectTypes {
+  __schema {
+    queryType {
+      fields {
+        name
+        description
+      }
+    }
+    mutationType {
+      fields {
+        name
+        description
+      }
+    }
+  }
+}`,
+    variables: '{}',
+  },
+];

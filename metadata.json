@@ -1,0 +1,6 @@
+{
+  "name": "ShellDeck — Компаньон SmartShell",
+  "description": "Веб-компаньон для управления компьютерным клубом через официальное GraphQL API SmartShell: карта зала, сессии, бронирования, клиенты, смена и консоль запросов.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
