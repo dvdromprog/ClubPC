@@ -2,6 +2,7 @@ import React, {useState} from 'react';
 import {ArrowRight, ClipboardCheck, Eye, EyeOff, KeyRound, Monitor, ShieldCheck, Terminal} from 'lucide-react';
 import {loginSmartShell} from '../lib/smartshellApi';
 import type {AccountMode, AuthSession} from '../types/smartshell';
+import {PWAInstallButton} from './PWAInstallButton';
 
 interface LoginScreenProps {
   onSuccess: (session: AuthSession) => void;
@@ -64,7 +65,8 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
             <span className="text-lg font-bold tracking-tight">ShellDeck</span>
           </div>
 
-          <div className="flex items-center gap-4 shrink-0">
+          <div className="flex items-center gap-3 shrink-0">
+            <PWAInstallButton />
             <button
               type="button"
               onClick={onToggleTheme}

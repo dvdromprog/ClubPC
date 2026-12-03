@@ -1,0 +1,10 @@
+services:
+  - type: web
+    name: shelldeck
+    runtime: node
+    plan: free
+    buildCommand: npm install && npm run build
+    startCommand: NODE_ENV=production npx tsx server.ts
+    envVars:
+      - key: NODE_ENV
+        value: production

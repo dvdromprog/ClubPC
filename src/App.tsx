@@ -23,6 +23,7 @@ import {GraphQLConsoleView} from './components/GraphQLConsoleView';
 import {HallView} from './components/HallView';
 import {LoginScreen} from './components/LoginScreen';
 import {PoliciesView} from './components/PoliciesView';
+import {PWAInstallButton} from './components/PWAInstallButton';
 import {ShiftOpsView} from './components/ShiftOpsView';
 import {
   claimHandoffSession,
@@ -624,7 +625,8 @@ export default function App() {
             </div>
           </div>
 
-          <div className="shrink-0">
+          <div className="shrink-0 flex items-center gap-2.5">
+            <PWAInstallButton />
             {showRefreshAction ? (
               <button
                 type="button"
