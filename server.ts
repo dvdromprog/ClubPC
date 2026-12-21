@@ -70,8 +70,43 @@ interface TelemetryReportEntry {
   updatedAt: number;
 }
 
+interface VoiceAgentToken {
+  hostId: number;
+  words: Set<string>;
+  expiresAt: number;
+  lastEventAt: number;
+}
+
+interface VoiceModerationEvent {
+  id: string;
+  hostId: number;
+  matchedWord: string;
+  occurredAt: string;
+}
+
 const telemetryStore = new Map<string, TelemetryReportEntry>();
 const verifiedTokenCache = new Map<string, number>();
+const voiceAgentTokens = new Map<string, VoiceAgentToken>();
+const voiceModerationEvents: VoiceModerationEvent[] = [];
+
+function pruneVoiceModerationData(now = Date.now()) {
+  for (const [hash, agent] of voiceAgentTokens.entries()) {
+    if (agent.expiresAt <= now) voiceAgentTokens.delete(hash);
+  }
+  const cutoff = now - 12 * 60 * 60_000;
+  while (voiceModerationEvents.length > 0) {
+    const first = voiceModerationEvents[0];
+    if (!first || Date.parse(first.occurredAt) >= cutoff) break;
+    voiceModerationEvents.shift();
+  }
+  while (voiceModerationEvents.length > 500) voiceModerationEvents.shift();
+}
+
+function bearerTokenFromHeader(header: string | undefined): string | null {
+  if (!header || !header.startsWith('Bearer ')) return null;
+  const token = header.slice(7).trim();
+  return token.length >= 10 && token.length <= 8192 ? token : null;
+}
 
 type SmartShellBearerVerification =
   | {status: 'valid'}
@@ -384,6 +419,27 @@ async function createServer() {
     res.json({ok: true});
   });
 
+  const authorizeSmartShellRequest = async (
+    req: express.Request,
+    res: express.Response
+  ): Promise<boolean> => {
+    const token = bearerTokenFromHeader(req.headers.authorization);
+    if (!token) {
+      res.status(401).json({error: 'Требуется корректный Bearer token.'});
+      return false;
+    }
+    const verification = await verifySmartShellBearer(token);
+    if (verification.status === 'unavailable') {
+      res.status(502).json({error: verification.message});
+      return false;
+    }
+    if (verification.status === 'invalid') {
+      res.status(401).json({error: 'Токен SmartShell не прошёл проверку.'});
+      return false;
+    }
+    return true;
+  };
+
   app.post('/api/smartshell/login', async (req, res) => {
     const result = await authenticateWithSmartShell(req.body);
     if (!result.ok) {
@@ -649,6 +705,113 @@ async function createServer() {
     }
     pruneTelemetryStore();
     res.json({items: Array.from(telemetryStore.values())});
+  });
+
+  app.post('/api/moderation/agent-token', async (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    if (!(await authorizeSmartShellRequest(req, res))) return;
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const hostId = Number(body.hostId);
+    if (!Number.isInteger(hostId) || hostId <= 0) {
+      res.status(400).json({error: 'Укажите корректный ID станции.'});
+      return;
+    }
+    if (!Array.isArray(body.words) || body.words.length === 0 || body.words.length > 50) {
+      res.status(400).json({error: 'Добавьте от 1 до 50 слов для локального распознавания.'});
+      return;
+    }
+    const words = new Set<string>();
+    for (const rawWord of body.words) {
+      if (
+        typeof rawWord !== 'string' ||
+        rawWord.trim().length === 0 ||
+        rawWord.trim().length > 64 ||
+        /[\u0000-\u001f]/.test(rawWord)
+      ) {
+        res.status(400).json({error: 'Словарь содержит некорректное слово.'});
+        return;
+      }
+      words.add(rawWord.trim().toLocaleLowerCase('ru-RU'));
+    }
+
+    pruneVoiceModerationData();
+    while (voiceAgentTokens.size >= 500) {
+      const oldest = voiceAgentTokens.keys().next().value;
+      if (!oldest) break;
+      voiceAgentTokens.delete(oldest);
+    }
+    const token = crypto.randomBytes(32).toString('base64url');
+    const expiresAt = Date.now() + 12 * 60 * 60_000;
+    const tokenHash = crypto.createHash('sha256').update(token).digest('hex');
+    voiceAgentTokens.set(tokenHash, {hostId, words, expiresAt, lastEventAt: 0});
+    res.status(201).json({token, expiresAt});
+  });
+
+  app.post('/api/moderation/events', (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    const token = bearerTokenFromHeader(req.headers.authorization);
+    if (!token || token.length < 32) {
+      res.status(401).json({error: 'Требуется действующий код агента.'});
+      return;
+    }
+    pruneVoiceModerationData();
+    const tokenHash = crypto.createHash('sha256').update(token).digest('hex');
+    const agent = voiceAgentTokens.get(tokenHash);
+    if (!agent) {
+      res.status(401).json({error: 'Код агента истёк или больше не действует.'});
+      return;
+    }
+
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const hostId = Number(body.hostId);
+    const matchedWord = typeof body.matchedWord === 'string'
+      ? body.matchedWord.trim().toLocaleLowerCase('ru-RU')
+      : '';
+    if (hostId !== agent.hostId || !agent.words.has(matchedWord)) {
+      res.status(400).json({error: 'Событие не соответствует станции или словарю агента.'});
+      return;
+    }
+    const now = Date.now();
+    if (now - agent.lastEventAt < 5000) {
+      res.status(429).json({error: 'Слишком частые события от агента.'});
+      return;
+    }
+    agent.lastEventAt = now;
+    const event: VoiceModerationEvent = {
+      id: crypto.randomUUID(),
+      hostId: agent.hostId,
+      matchedWord,
+      occurredAt: new Date(now).toISOString(),
+    };
+    voiceModerationEvents.push(event);
+    pruneVoiceModerationData(now);
+    res.status(201).json({event});
+  });
+
+  app.post('/api/moderation/agent-token/revoke', (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    const token = bearerTokenFromHeader(req.headers.authorization);
+    if (!token || token.length < 32) {
+      res.status(401).json({error: 'Требуется действующий код агента.'});
+      return;
+    }
+    const tokenHash = crypto.createHash('sha256').update(token).digest('hex');
+    if (!voiceAgentTokens.delete(tokenHash)) {
+      res.status(401).json({error: 'Код агента истёк или больше не действует.'});
+      return;
+    }
+    res.json({ok: true});
+  });
+
+  app.get('/api/moderation/events', async (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    if (!(await authorizeSmartShellRequest(req, res))) return;
+    pruneVoiceModerationData();
+    res.json({
+      items: [...voiceModerationEvents]
+        .sort((a, b) => b.occurredAt.localeCompare(a.occurredAt))
+        .slice(0, 100),
+    });
   });
 
   if (!IS_PRODUCTION) {

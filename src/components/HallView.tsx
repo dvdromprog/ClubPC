@@ -2199,7 +2199,7 @@ Write-Host "Правила для ${alias} обновлены."
                           className="h-9 px-3 rounded-lg border border-emerald-200 dark:border-emerald-800 text-emerald-700 dark:text-emerald-400 hover:bg-emerald-50 dark:hover:bg-emerald-950/30 text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap"
                         >
                           <ExternalLink className="w-3.5 h-3.5" />
-                          <span>Вкладки SmartShell + микрофон (Chrome / Firefox / Edge)</span>
+                          <span>Правила, разрешения и голосовая модерация</span>
                         </button>
                       )}
                     </div>

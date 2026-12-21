@@ -89,8 +89,6 @@ export default function App() {
   const [launchIntent, setLaunchIntent] = useState<{
     tab?: ActiveTab;
     subTab?: 'restrictions' | 'remote';
-    autoStart?: boolean;
-    hostQuery?: string;
   }>({});
 
   // Live club data states (staff / org)
@@ -244,15 +242,10 @@ export default function App() {
         ? rawSub
         : undefined;
 
-    const autoStart = params.get('autostart') === '1';
-    const hostQuery = params.get('host')?.trim() || undefined;
-
-    if (parsedTab || parsedSub || autoStart || hostQuery) {
+    if (parsedTab || parsedSub) {
       setLaunchIntent({
         tab: parsedTab,
         subTab: parsedSub,
-        autoStart,
-        hostQuery,
       });
       if (parsedTab) {
         setActiveTab(parsedTab);
@@ -693,12 +686,10 @@ export default function App() {
               hostNotes={hostNotes}
               hostRuleProfiles={hostRuleProfiles}
               onUpdateHostRule={handleUpdateHostRuleProfile}
-              onOpenPermissionsLauncher={(hostAlias) => {
+              onOpenPermissionsLauncher={() => {
                 setLaunchIntent({
                   tab: 'policies',
                   subTab: 'restrictions',
-                  autoStart: true,
-                  hostQuery: hostAlias,
                 });
                 setActiveTab('policies');
               }}
@@ -784,8 +775,6 @@ export default function App() {
               onUpdateHostRule={handleUpdateHostRuleProfile}
               onBulkUpdateHostRules={handleBulkUpdateHostRuleProfiles}
               initialSubTab={launchIntent.subTab}
-              autoStartPermissions={launchIntent.autoStart}
-              initialHostQuery={launchIntent.hostQuery}
               onRefreshHosts={() => {
                 if (session) void loadHallData(session);
               }}

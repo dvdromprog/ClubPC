@@ -177,17 +177,6 @@ export interface HostCommandTemplate {
   arguments?: string | null;
 }
 
-export type ModerationActionType = 'penalty_5s' | 'penalty_30s' | 'show_message' | 'mute_audio';
-
-export interface ModerationLogEntry {
-  id: string;
-  timestamp: string;
-  hostLabel: string;
-  matchedWord: string;
-  actionLabel: string;
-  status: 'sent' | 'local';
-}
-
 export interface ShiftChecklistItem {
   id: string;
   category: string;
