@@ -25,6 +25,8 @@ export const ShiftOpsView: React.FC<ShiftOpsViewProps> = ({
   const [newTaskTitle, setNewTaskTitle] = useState('');
   const [newTaskCategory, setNewTaskCategory] = useState('Зал');
   const [copiedReport, setCopiedReport] = useState(false);
+  const [copyError, setCopyError] = useState('');
+  const [manualReport, setManualReport] = useState('');
 
   // Group / tournament calculator
   const [pcCount, setPcCount] = useState(5);
@@ -66,12 +68,15 @@ export const ShiftOpsView: React.FC<ShiftOpsViewProps> = ({
         : '';
 
     const report = `Отчёт по смене (${new Date().toLocaleString('ru-RU')})\nВыполнено задач: ${completedCount}/${checklist.length}\n\n${doneLines}${noteLines}`;
+    setCopyError('');
+    setManualReport('');
     try {
       await navigator.clipboard.writeText(report);
       setCopiedReport(true);
       setTimeout(() => setCopiedReport(false), 2000);
     } catch {
-      // Clipboard might be restricted in some contexts
+      setManualReport(report);
+      setCopyError('Не удалось скопировать отчёт. Выделите текст ниже и скопируйте вручную.');
     }
   };
 
@@ -118,6 +123,22 @@ export const ShiftOpsView: React.FC<ShiftOpsViewProps> = ({
             </button>
           </div>
         </div>
+
+        {copyError && (
+          <div
+            role="alert"
+            className="p-3 rounded-lg border border-amber-200 dark:border-amber-900/60 bg-amber-50 dark:bg-amber-950/30 text-xs text-amber-800 dark:text-amber-300 space-y-2"
+          >
+            <p>{copyError}</p>
+            <textarea
+              readOnly
+              value={manualReport}
+              onFocus={(e) => e.currentTarget.select()}
+              aria-label="Текст отчёта для ручного копирования"
+              className="w-full min-h-24 p-2 rounded-md border border-amber-300 dark:border-amber-800 bg-white dark:bg-[#0B0F17] font-mono"
+            />
+          </div>
+        )}
 
         <div className="divide-y divide-slate-100 dark:divide-slate-800">
           {checklist.map((item) => (

@@ -244,7 +244,7 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
     [hosts, hostRuleProfiles]
   );
 
-  const handleApplyRulesForHosts = async (targetIds: number[]) => {
+  const handleNotifyRuleHosts = async (targetIds: number[]) => {
     if (targetIds.length === 0) {
       setRulesApplyFeedback({
         type: 'err',
@@ -252,30 +252,39 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
       });
       return;
     }
-    const timeStr = new Date().toLocaleTimeString('ru-RU', {hour: '2-digit', minute: '2-digit'});
+    if (!session) {
+      setRulesApplyFeedback({
+        type: 'err',
+        text: 'Войдите в аккаунт администратора SmartShell, чтобы отправить уведомление.',
+      });
+      return;
+    }
+    const onlineTargets = hosts
+      .filter((host) => targetIds.includes(host.id) && host.online)
+      .map((host) => host.id);
+    if (onlineTargets.length === 0) {
+      setRulesApplyFeedback({
+        type: 'err',
+        text: 'Среди выбранных ПК нет станций в сети. Уведомление не отправлено.',
+      });
+      return;
+    }
+
     setRulesApplyLoading(true);
     setRulesApplyFeedback(null);
     try {
-      if (session) {
-        const onlineTargets = hosts
-          .filter((h) => targetIds.includes(h.id) && h.online)
-          .map((h) => h.id);
-        if (onlineTargets.length > 0) {
-          await sendHostsCommand({
-            token: session.accessToken,
-            endpointKey: session.endpointKey,
-            hostIds: onlineTargets,
-            action: 'SHOW_MESSAGE',
-            param: 'Правила безопасности и разрешений браузера обновлены администратором.',
-          });
-        }
-      }
-      onBulkUpdateHostRules?.(targetIds, {lastAppliedAt: timeStr});
+      await sendHostsCommand({
+        token: session.accessToken,
+        endpointKey: session.endpointKey,
+        hostIds: onlineTargets,
+        action: 'SHOW_MESSAGE',
+        param: 'Администратор обновил настройки правил. Для применения запустите сценарий Windows.',
+      });
       setRulesApplyFeedback({
         type: 'ok',
-        text: `Правила применены к ПК (${targetIds.length} шт.) в ${timeStr}.`,
+        text: `Уведомление отправлено на ${onlineTargets.length} ПК. Чтобы применить настройки, запустите сценарий Windows на станциях.`,
       });
-      if (session) onRefreshHosts();
+      onRefreshHosts();
     } catch (err) {
       setRulesApplyFeedback({
         type: 'err',
@@ -1866,8 +1875,8 @@ while ($true) {
                   Переключатели правил для каждого ПК ({enabledRuleHosts.length} из {hosts.length} вкл.)
                 </h3>
                 <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                  Включайте или отключайте правила индивидуально на каждой станции, настраивайте набор
-                  ограничений и применяйте их одним нажатием.
+                  Настройте профиль ограничений и скачайте сценарий Windows ниже. Кнопки отправки
+                  уведомляют онлайн-станции, но не применяют системные настройки удалённо.
                 </p>
               </div>
               {hosts.length > 0 && (
@@ -1899,12 +1908,12 @@ while ($true) {
                   <button
                     type="button"
                     disabled={rulesApplyLoading || enabledRuleHosts.length === 0}
-                    onClick={() => void handleApplyRulesForHosts(enabledRuleHosts.map((h) => h.id))}
+                    onClick={() => void handleNotifyRuleHosts(enabledRuleHosts.map((h) => h.id))}
                     className="h-8 px-3 rounded-lg bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white text-xs font-medium whitespace-nowrap"
                   >
                     {rulesApplyLoading
-                      ? 'Применение...'
-                      : `Применить правила (${enabledRuleHosts.length})`}
+                      ? 'Отправка...'
+                      : `Уведомить онлайн ПК (${enabledRuleHosts.length})`}
                   </button>
                 </div>
               )}
@@ -1952,7 +1961,7 @@ while ($true) {
                             <div className="font-medium text-slate-900 dark:text-white">{label}</div>
                             <div className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
                               ID {host.id} · {host.online ? 'В сети' : 'Офлайн'}
-                              {rule.lastAppliedAt ? ` · прим. ${rule.lastAppliedAt}` : ''}
+                              {rule.lastAppliedAt ? ` · уведомление ${rule.lastAppliedAt}` : ''}
                             </div>
                           </td>
                           <td className="py-2 px-3">
@@ -2041,10 +2050,10 @@ while ($true) {
                             <button
                               type="button"
                               disabled={rulesApplyLoading}
-                              onClick={() => void handleApplyRulesForHosts([host.id])}
+                              onClick={() => void handleNotifyRuleHosts([host.id])}
                               className="h-7 px-2.5 rounded-md border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-xs font-medium whitespace-nowrap"
                             >
-                              Применить
+                              Уведомить
                             </button>
                           </td>
                         </tr>

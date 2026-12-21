@@ -73,12 +73,17 @@ interface TelemetryReportEntry {
 const telemetryStore = new Map<string, TelemetryReportEntry>();
 const verifiedTokenCache = new Map<string, number>();
 
-async function verifySmartShellBearer(token: string): Promise<boolean> {
+type SmartShellBearerVerification =
+  | {status: 'valid'}
+  | {status: 'invalid'}
+  | {status: 'unavailable'; message: string};
+
+async function verifySmartShellBearer(token: string): Promise<SmartShellBearerVerification> {
   const hash = crypto.createHash('sha256').update(token).digest('hex');
   const now = Date.now();
   const cachedUntil = verifiedTokenCache.get(hash);
   if (cachedUntil && cachedUntil > now) {
-    return true;
+    return {status: 'valid'};
   }
   try {
     const {status, body} = await forwardGraphQL(
@@ -86,18 +91,44 @@ async function verifySmartShellBearer(token: string): Promise<boolean> {
       {query: 'query verifyAuth { hostsOverview { id } }'},
       token
     );
-    const parsed = body as {data?: {hostsOverview?: unknown[]}; errors?: unknown[]};
-    const valid = status === 200 && Array.isArray(parsed?.data?.hostsOverview) && !parsed?.errors?.length;
-    if (valid) {
+    const parsed = body as {
+      data?: {hostsOverview?: unknown[]};
+      errors?: Array<{message?: unknown}>;
+    };
+    if (status === 200 && Array.isArray(parsed?.data?.hostsOverview) && !parsed?.errors?.length) {
       if (verifiedTokenCache.size >= 100) {
         const oldest = verifiedTokenCache.keys().next().value;
         if (oldest) verifiedTokenCache.delete(oldest);
       }
       verifiedTokenCache.set(hash, now + 5 * 60_000);
+      return {status: 'valid'};
     }
-    return valid;
-  } catch {
-    return false;
+    const messages = Array.isArray(parsed?.errors)
+      ? parsed.errors.flatMap((error) =>
+          typeof error?.message === 'string' ? [error.message] : []
+        )
+      : [];
+    if (
+      status === 401 ||
+      status === 403 ||
+      messages.some((message) => /unauth|invalid.{0,12}token|token.{0,12}invalid|forbidden/i.test(message))
+    ) {
+      return {status: 'invalid'};
+    }
+    return {
+      status: 'unavailable',
+      message: status >= 500
+        ? `SmartShell вернул ошибку HTTP ${status} при проверке токена.`
+        : 'Не удалось проверить токен: SmartShell вернул неожиданный ответ.',
+    };
+  } catch (error) {
+    return {
+      status: 'unavailable',
+      message:
+        error instanceof Error && error.name === 'AbortError'
+          ? 'Превышено время ожидания ответа от SmartShell при проверке токена.'
+          : 'Нет соединения с SmartShell для проверки токена.',
+    };
   }
 }
 
@@ -522,8 +553,12 @@ async function createServer() {
       res.status(401).json({error: 'Некорректный токен авторизации.'});
       return;
     }
-    const isValid = await verifySmartShellBearer(token);
-    if (!isValid) {
+    const verification = await verifySmartShellBearer(token);
+    if (verification.status === 'unavailable') {
+      res.status(502).json({error: verification.message});
+      return;
+    }
+    if (verification.status === 'invalid') {
       res.status(401).json({error: 'Токен SmartShell не прошёл проверку.'});
       return;
     }
@@ -603,8 +638,12 @@ async function createServer() {
       res.status(401).json({error: 'Некорректный токен авторизации.'});
       return;
     }
-    const isValid = await verifySmartShellBearer(token);
-    if (!isValid) {
+    const verification = await verifySmartShellBearer(token);
+    if (verification.status === 'unavailable') {
+      res.status(502).json({error: verification.message});
+      return;
+    }
+    if (verification.status === 'invalid') {
       res.status(401).json({error: 'Токен SmartShell не прошёл проверку.'});
       return;
     }

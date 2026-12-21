@@ -774,10 +774,17 @@ export const HallView: React.FC<HallViewProps> = ({
       profanityMonitor: true,
     };
 
-  const handleApplyRulesToHost = async (host: HostOverview) => {
+  const handleNotifyRuleHost = async (host: HostOverview) => {
     const profile = getHostRule(host.id);
     const label = host.alias || `ПК #${host.position ?? host.id}`;
-    const timeStr = new Date().toLocaleTimeString('ru-RU', {hour: '2-digit', minute: '2-digit'});
+    if (!host.online) {
+      setActionMessage({
+        type: 'err',
+        text: `${label} не в сети. Уведомление не отправлено.`,
+      });
+      return;
+    }
+
     setActionLoading(true);
     setActionMessage(null);
     try {
@@ -787,21 +794,18 @@ export const HallView: React.FC<HallViewProps> = ({
       if (profile.autoAllowMic) activeList.push('авто-микрофон');
       if (profile.profanityMonitor) activeList.push('фильтр лексики');
 
-      if (host.online) {
-        await sendHostsCommand({
-          token: session.accessToken,
-          endpointKey: session.endpointKey,
-          hostIds: [host.id],
-          action: 'SHOW_MESSAGE',
-          param: profile.rulesEnabled
-            ? `Правила клуба применены: ${activeList.join(', ') || 'базовая защита'}.`
-            : 'Ограничения правил временно сняты администратором.',
-        });
-      }
-      onUpdateHostRule?.(host.id, {lastAppliedAt: timeStr});
+      await sendHostsCommand({
+        token: session.accessToken,
+        endpointKey: session.endpointKey,
+        hostIds: [host.id],
+        action: 'SHOW_MESSAGE',
+        param: profile.rulesEnabled
+          ? `Настройки профиля: ${activeList.join(', ') || 'базовая защита'}. Для применения запустите сценарий Windows.`
+          : 'Ограничения профиля отключены администратором. Для применения запустите сценарий Windows.',
+      });
       setActionMessage({
         type: 'ok',
-        text: `${profile.rulesEnabled ? 'Правила применены' : 'Отключение правил применено'} для ${label} (${timeStr}).`,
+        text: `Уведомление о профиле отправлено на ${label}. Для применения системных настроек запустите сценарий Windows.`,
       });
       onRefresh();
     } catch (err) {
@@ -1527,7 +1531,7 @@ Write-Host "Правила для ${alias} обновлены."
                               rulesEnabled: !getHostRule(host.id).rulesEnabled,
                             })
                           }
-                          title="Переключатель применения правил для этого ПК"
+                          title="Включение профиля правил для этого ПК"
                           className={`px-2 py-1 rounded-md border text-[11px] font-medium inline-flex items-center gap-1.5 transition-colors whitespace-nowrap ${
                             getHostRule(host.id).rulesEnabled
                               ? 'border-blue-200 dark:border-blue-800 text-blue-700 dark:text-blue-400 bg-blue-50/70 dark:bg-blue-950/30'
@@ -2105,12 +2109,12 @@ Write-Host "Правила для ${alias} обновлены."
                       <div className="flex items-center justify-between gap-3">
                         <div>
                           <div className="text-sm font-semibold text-slate-900 dark:text-white">
-                            Применять правила на {hostDisplayName}
+                            Профиль правил на {hostDisplayName}
                           </div>
                           <div className="text-xs text-slate-500 dark:text-slate-400 font-mono tabular-nums">
                             {rule.lastAppliedAt
-                              ? `Последнее применение: ${rule.lastAppliedAt}`
-                              : 'Правила ещё не отправлялись'}
+                              ? `Последнее уведомление: ${rule.lastAppliedAt}`
+                              : 'Уведомления ещё не отправлялись'}
                           </div>
                         </div>
                         <button
@@ -2175,10 +2179,10 @@ Write-Host "Правила для ${alias} обновлены."
                       <button
                         type="button"
                         disabled={actionLoading}
-                        onClick={() => void handleApplyRulesToHost(liveHost)}
+                        onClick={() => void handleNotifyRuleHost(liveHost)}
                         className="h-9 px-3 rounded-lg bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white text-xs font-medium whitespace-nowrap"
                       >
-                        {actionLoading ? 'Применение...' : 'Применить правила на этом ПК'}
+                        {actionLoading ? 'Отправка...' : 'Уведомить о профиле'}
                       </button>
                       <button
                         type="button"

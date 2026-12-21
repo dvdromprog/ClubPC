@@ -240,10 +240,16 @@ export async function fetchHostGroups(
     endpointKey,
     query,
   });
-  if (!res.errors?.length && Array.isArray(res.data?.hostGroups)) {
-    return res.data.hostGroups;
+  const err = getFirstErrorMessage(res);
+  if (err) {
+    throw new Error(err);
   }
-  return [];
+  const groups = res.data?.hostGroups;
+  if (groups == null) return [];
+  if (!Array.isArray(groups)) {
+    throw new Error('SmartShell вернул некорректный список зон.');
+  }
+  return groups;
 }
 
 export async function fetchBookings(
@@ -575,10 +581,16 @@ export async function fetchHostCommandTemplates(
   const res = await executeGraphQL<{
     hostCommandTemplates?: Array<{id: number; title: string; path: string; arguments?: string | null}>;
   }>({token, endpointKey, query});
-  if (res.errors?.length) {
-    return [];
+  const err = getFirstErrorMessage(res);
+  if (err) {
+    throw new Error(err);
   }
-  return res.data?.hostCommandTemplates ?? [];
+  const templates = res.data?.hostCommandTemplates;
+  if (templates == null) return [];
+  if (!Array.isArray(templates)) {
+    throw new Error('SmartShell вернул некорректный список шаблонов команд.');
+  }
+  return templates;
 }
 
 export async function sendHostPenalty(params: {
@@ -631,6 +643,10 @@ export async function sendHostsCommand(params: {
     | 'SEND_LOGS';
   param?: string;
 }): Promise<number> {
+  const hostIds = params.hostIds.filter((id) => Number.isInteger(id) && id > 0);
+  if (hostIds.length === 0) {
+    throw new Error('Не выбраны корректные ID станций для команды.');
+  }
   const paramPart =
     params.param !== undefined && params.param.trim().length > 0
       ? `, param: ${JSON.stringify(params.param.trim())}`
@@ -638,7 +654,7 @@ export async function sendHostsCommand(params: {
   const mutation = `
     mutation createCommands {
       createCommands(input: {
-        host_ids: [${params.hostIds.join(', ')}]
+        host_ids: [${hostIds.join(', ')}]
         action: ${params.action}${paramPart}
       }) {
         commands {
@@ -660,7 +676,11 @@ export async function sendHostsCommand(params: {
   if (err) {
     throw new Error(err);
   }
-  return res.data?.createCommands?.commands?.length ?? params.hostIds.length;
+  const commands = res.data?.createCommands?.commands;
+  if (!Array.isArray(commands) || commands.length === 0) {
+    throw new Error('SmartShell не подтвердил отправку команды на станции.');
+  }
+  return commands.length;
 }
 
 export async function setHostServiceMode(params: {
@@ -733,10 +753,13 @@ export async function sendWakeHosts(params: {
   }
 
   const ok = isSingle ? res.data?.sendWakePacket : res.data?.sendWakePackets;
-  if (ok === false) {
+  if (typeof ok !== 'boolean') {
+    throw new Error('SmartShell не подтвердил отправку Wake-on-LAN пакета.');
+  }
+  if (!ok) {
     throw new Error('SmartShell отклонил отправку Wake-on-LAN пакета.');
   }
-  return Boolean(ok ?? true);
+  return true;
 }
 
 export async function fetchHostDetails(
@@ -841,10 +864,15 @@ export async function fetchHostEvents(
     endpointKey,
     query,
   });
-  if (res.errors?.length) {
-    return [];
+  const err = getFirstErrorMessage(res);
+  if (err) {
+    throw new Error(err);
   }
-  const items = res.data?.eventList?.data ?? [];
+  const items = res.data?.eventList?.data;
+  if (items == null) return [];
+  if (!Array.isArray(items)) {
+    throw new Error('SmartShell вернул некорректный список событий.');
+  }
   return items.filter((ev) => ev.initiatorHost?.id === hostId).slice(0, 15);
 }
 
@@ -874,7 +902,10 @@ export async function stopHostClientSession(params: {
   if (err) {
     throw new Error(err);
   }
-  return Boolean(res.data?.stopClientSession?.id);
+  if (!res.data?.stopClientSession?.id) {
+    throw new Error('SmartShell не подтвердил завершение сессии.');
+  }
+  return true;
 }
 
 export async function moveClientSessionHost(params: {
@@ -907,7 +938,10 @@ export async function moveClientSessionHost(params: {
   if (err) {
     throw new Error(err);
   }
-  return Boolean(res.data?.changeClientSessionHost?.id);
+  if (!res.data?.changeClientSessionHost?.id) {
+    throw new Error('SmartShell не подтвердил перенос сессии.');
+  }
+  return true;
 }
 
 export async function fetchLocalTelemetry(token: string): Promise<LocalHardwareTelemetry[]> {

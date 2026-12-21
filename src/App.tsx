@@ -116,6 +116,7 @@ export default function App() {
   const [clientProfile, setClientProfile] = useState<ClientRecord | null>(null);
   const [clientLoading, setClientLoading] = useState(false);
   const [clientError, setClientError] = useState<string | null>(null);
+  const [clientProfileError, setClientProfileError] = useState<string | null>(null);
 
   // Shift companion states
   const [checklist, setChecklist] = useState<ShiftChecklistItem[]>(INITIAL_CHECKLIST);
@@ -184,18 +185,36 @@ export default function App() {
   const loadClientProfileData = useCallback(async (activeSession: AuthSession) => {
     setClientLoading(true);
     setClientError(null);
-    try {
-      const [meRes, bookingsRes] = await Promise.all([
-        fetchClientMe(activeSession.accessToken, activeSession.endpointKey),
-        fetchClientBookings(activeSession.accessToken, activeSession.endpointKey),
-      ]);
-      setClientProfile(meRes);
-      setBookings(bookingsRes);
-    } catch (err) {
-      setClientError(err instanceof Error ? err.message : 'Не удалось загрузить профиль игрока.');
-    } finally {
-      setClientLoading(false);
+    setClientProfileError(null);
+    const [profileResult, bookingsResult] = await Promise.allSettled([
+      fetchClientMe(activeSession.accessToken, activeSession.endpointKey),
+      fetchClientBookings(activeSession.accessToken, activeSession.endpointKey),
+    ]);
+
+    const errors: string[] = [];
+    if (profileResult.status === 'fulfilled') {
+      setClientProfile(profileResult.value);
+    } else {
+      const message =
+        profileResult.reason instanceof Error
+          ? profileResult.reason.message
+          : 'Не удалось загрузить профиль игрока.';
+      errors.push(message);
+      setClientProfileError(message);
     }
+
+    if (bookingsResult.status === 'fulfilled') {
+      setBookings(bookingsResult.value);
+    } else {
+      errors.push(
+        bookingsResult.reason instanceof Error
+          ? bookingsResult.reason.message
+          : 'Не удалось загрузить бронирования игрока.'
+      );
+    }
+
+    setClientError(errors.length > 0 ? errors.join(' ') : null);
+    setClientLoading(false);
   }, []);
 
   const handleLoginSuccess = (newSession: AuthSession) => {
@@ -342,6 +361,7 @@ export default function App() {
     setBookingsError(null);
     setCatalogError(null);
     setClientError(null);
+    setClientProfileError(null);
   };
 
   const handleToggleChecklist = (id: string) => {
@@ -734,7 +754,11 @@ export default function App() {
                 <div className="p-10 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] text-center space-y-2">
                   <UserCheck className="w-8 h-8 text-slate-400 mx-auto" />
                   <div className="text-sm font-medium text-slate-900 dark:text-white">
-                    {clientLoading ? 'Загрузка профиля...' : 'Профиль игрока загружается'}
+                    {clientLoading
+                      ? 'Загрузка профиля...'
+                      : clientProfileError
+                        ? 'Не удалось загрузить профиль игрока.'
+                        : 'Профиль игрока не найден.'}
                   </div>
                 </div>
               )}
