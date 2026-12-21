@@ -88,7 +88,7 @@ export default function App() {
   const [handoffError, setHandoffError] = useState<string | null>(null);
   const [launchIntent, setLaunchIntent] = useState<{
     tab?: ActiveTab;
-    subTab?: 'restrictions' | 'remote' | 'moderation';
+    subTab?: 'restrictions' | 'remote';
     autoStart?: boolean;
     hostQuery?: string;
   }>({});
@@ -99,15 +99,18 @@ export default function App() {
   const [commandTemplates, setCommandTemplates] = useState<HostCommandTemplate[]>([]);
   const [hostsLoading, setHostsLoading] = useState(false);
   const [hostsError, setHostsError] = useState<string | null>(null);
+  const [hostsLoaded, setHostsLoaded] = useState(false);
 
   const [bookings, setBookings] = useState<BookingRecord[]>([]);
   const [bookingsLoading, setBookingsLoading] = useState(false);
   const [bookingsError, setBookingsError] = useState<string | null>(null);
+  const [bookingsLoaded, setBookingsLoaded] = useState(false);
 
   const [goods, setGoods] = useState<GoodItem[]>([]);
   const [services, setServices] = useState<ServiceItem[]>([]);
   const [catalogLoading, setCatalogLoading] = useState(false);
   const [catalogError, setCatalogError] = useState<string | null>(null);
+  const [catalogLoaded, setCatalogLoaded] = useState(false);
 
   // Client/player profile state (when accountMode === 'client')
   const [clientProfile, setClientProfile] = useState<ClientRecord | null>(null);
@@ -139,6 +142,7 @@ export default function App() {
       setHostsError(err instanceof Error ? err.message : 'Не удалось загрузить станции зала.');
     } finally {
       setHostsLoading(false);
+      setHostsLoaded(true);
     }
   }, []);
 
@@ -155,6 +159,7 @@ export default function App() {
       setBookingsError(err instanceof Error ? err.message : 'Не удалось загрузить бронирования.');
     } finally {
       setBookingsLoading(false);
+      setBookingsLoaded(true);
     }
   }, []);
 
@@ -172,6 +177,7 @@ export default function App() {
       setCatalogError(err instanceof Error ? err.message : 'Не удалось загрузить товары и тарифы.');
     } finally {
       setCatalogLoading(false);
+      setCatalogLoaded(true);
     }
   }, []);
 
@@ -215,7 +221,7 @@ export default function App() {
 
     const rawSub = params.get('subtab');
     const parsedSub =
-      rawSub === 'moderation' || rawSub === 'restrictions' || rawSub === 'remote'
+      rawSub === 'restrictions' || rawSub === 'remote'
         ? rawSub
         : undefined;
 
@@ -275,14 +281,13 @@ export default function App() {
 
   useEffect(() => {
     if (!session || session.accountMode === 'client') return;
-    if (activeTab === 'hall' && hosts.length === 0 && !hostsLoading && !hostsError) {
+    if (activeTab === 'hall' && !hostsLoaded && !hostsLoading && !hostsError) {
       void loadHallData(session);
-    } else if (activeTab === 'bookings' && bookings.length === 0 && !bookingsLoading && !bookingsError) {
+    } else if (activeTab === 'bookings' && !bookingsLoaded && !bookingsLoading && !bookingsError) {
       void loadBookingsData(session);
     } else if (
       activeTab === 'catalog' &&
-      goods.length === 0 &&
-      services.length === 0 &&
+      !catalogLoaded &&
       !catalogLoading &&
       !catalogError
     ) {
@@ -292,13 +297,16 @@ export default function App() {
     session,
     activeTab,
     hosts.length,
+    hostsLoaded,
     hostsLoading,
     hostsError,
     bookings.length,
+    bookingsLoaded,
     bookingsLoading,
     bookingsError,
     goods.length,
     services.length,
+    catalogLoaded,
     catalogLoading,
     catalogError,
     loadHallData,
@@ -327,6 +335,9 @@ export default function App() {
     setGoods([]);
     setServices([]);
     setClientProfile(null);
+    setHostsLoaded(false);
+    setBookingsLoaded(false);
+    setCatalogLoaded(false);
     setHostsError(null);
     setBookingsError(null);
     setCatalogError(null);
@@ -665,7 +676,7 @@ export default function App() {
               onOpenPermissionsLauncher={(hostAlias) => {
                 setLaunchIntent({
                   tab: 'policies',
-                  subTab: 'moderation',
+                  subTab: 'restrictions',
                   autoStart: true,
                   hostQuery: hostAlias,
                 });

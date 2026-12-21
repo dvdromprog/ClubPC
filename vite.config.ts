@@ -109,6 +109,7 @@ export default defineConfig(() => {
       },
     },
     server: {
+      allowedHosts: ['9867e4ac-7720-4bcb-88d1-ecf94ec84f67--3000.northcentralus.adcproxy.io'],
       // HMR is disabled in AI Studio via DISABLE_HMR env var.
       // Do not modify—file watching is disabled to prevent flickering during agent edits.
       hmr: process.env.DISABLE_HMR !== 'true',

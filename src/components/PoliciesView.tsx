@@ -46,7 +46,7 @@ interface PoliciesViewProps {
   hostRuleProfiles?: Record<number, HostRuleProfile>;
   onUpdateHostRule?: (hostId: number, patch: Partial<HostRuleProfile>) => void;
   onBulkUpdateHostRules?: (hostIds: number[], patch: Partial<HostRuleProfile>) => void;
-  initialSubTab?: 'restrictions' | 'remote' | 'moderation';
+  initialSubTab?: 'restrictions' | 'remote';
   autoStartPermissions?: boolean;
   initialHostQuery?: string;
   onRefreshHosts: () => void;
@@ -117,8 +117,8 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
   initialHostQuery,
   onRefreshHosts,
 }) => {
-  const [subTab, setSubTab] = useState<'restrictions' | 'remote' | 'moderation'>(
-    initialSubTab ?? 'remote'
+  const [subTab, setSubTab] = useState<'restrictions' | 'remote'>(
+    initialSubTab === 'restrictions' ? 'restrictions' : 'remote'
   );
 
   // Shared Target Scope: all PCs, online PCs, or manual per-PC selection
@@ -659,7 +659,7 @@ if ((-not $loginName -or -not $rawPass) -and [Environment]::UserInteractive) {
   }
 }
 
-$baseLaunchUrl = "$clubOrigin/?tab=policies&subtab=moderation&autostart=1&host=$([Uri]::EscapeDataString($env:COMPUTERNAME))"
+$baseLaunchUrl = "$clubOrigin/?tab=policies&subtab=restrictions&host=$([Uri]::EscapeDataString($env:COMPUTERNAME))"
 $codes = @()
 
 if ($loginName -and $rawPass) {
@@ -1230,7 +1230,7 @@ while ($true) {
 
   const refreshHandoffLaunchUrl = async () => {
     setHandoffPrepareError(null);
-    const baseUrl = `${safeMicOrigin}/?tab=policies&subtab=moderation&autostart=1`;
+    const baseUrl = `${safeMicOrigin}/?tab=policies&subtab=restrictions`;
     if (!session) {
       setHandoffLaunchUrl(baseUrl);
       setBrowserHandoffUrls({chrome: baseUrl, firefox: baseUrl, edge: baseUrl});
@@ -1276,14 +1276,14 @@ while ($true) {
   const safeEdgeProtocolHref = useMemo(() => {
     const raw =
       browserHandoffUrls?.edge ||
-      `${safeMicOrigin}/?tab=policies&subtab=moderation&autostart=1`;
+      `${safeMicOrigin}/?tab=policies&subtab=restrictions`;
     const checked = toSafeHttpUrl(raw);
     return checked ? `microsoft-edge:${checked}` : undefined;
   }, [browserHandoffUrls?.edge, safeMicOrigin]);
 
   const handleCopyBrowserHandoffUrl = async (browserKey: 'chrome' | 'firefox' | 'edge') => {
     setHandoffPrepareError(null);
-    const baseUrl = `${safeMicOrigin}/?tab=policies&subtab=moderation&autostart=1`;
+    const baseUrl = `${safeMicOrigin}/?tab=policies&subtab=restrictions`;
     try {
       let targetUrl = baseUrl;
       if (session) {
@@ -1313,7 +1313,7 @@ while ($true) {
     }
 
     const baseUrl = toSafeHttpUrl(
-      `${safeMicOrigin}/?tab=policies&subtab=moderation&autostart=1`
+      `${safeMicOrigin}/?tab=policies&subtab=restrictions`
     );
     if (!baseUrl) {
       setHandoffPrepareError('Укажите корректный http/https адрес панели клуба.');
@@ -1415,15 +1415,13 @@ while ($true) {
   };
 
   useEffect(() => {
-    if (subTab === 'moderation' || subTab === 'restrictions') {
+    if (subTab === 'restrictions') {
       void refreshHandoffLaunchUrl();
     }
   }, [subTab, session?.accessToken, safeMicOrigin]);
 
   useEffect(() => {
-    if (initialSubTab) {
-      setSubTab(initialSubTab);
-    }
+    setSubTab(initialSubTab === 'restrictions' ? 'restrictions' : 'remote');
   }, [initialSubTab]);
 
   useEffect(() => {
@@ -1440,61 +1438,6 @@ while ($true) {
       setModerationSingleHostId(String(matched.id));
     }
   }, [initialHostQuery, hosts]);
-
-  useEffect(() => {
-    if (autoStartPermissions && subTab === 'moderation' && !autoStartDoneRef.current) {
-      autoStartDoneRef.current = true;
-      void requestPermissionsAndStart();
-    }
-  }, [autoStartPermissions, subTab]);
-
-  useEffect(() => {
-    let cancelled = false;
-    let permStatus: PermissionStatus | null = null;
-
-    const checkMicPermission = async () => {
-      if (typeof navigator === 'undefined' || !navigator.permissions?.query) {
-        return;
-      }
-      try {
-        const status = await navigator.permissions.query({name: 'microphone' as PermissionName});
-        if (cancelled) return;
-        permStatus = status;
-        setMicPermissionState(status.state);
-        if (
-          status.state === 'granted' &&
-          subTab === 'moderation' &&
-          autoStartMicWhenGranted &&
-          !micActiveRef.current
-        ) {
-          startMicMonitor();
-        }
-        status.onchange = () => {
-          if (cancelled) return;
-          setMicPermissionState(status.state);
-          if (
-            status.state === 'granted' &&
-            subTab === 'moderation' &&
-            autoStartMicWhenGranted &&
-            !micActiveRef.current
-          ) {
-            startMicMonitor();
-          }
-        };
-      } catch {
-        // Permissions API may not support microphone query in some browsers
-      }
-    };
-
-    void checkMicPermission();
-
-    return () => {
-      cancelled = true;
-      if (permStatus) {
-        permStatus.onchange = null;
-      }
-    };
-  }, [subTab, autoStartMicWhenGranted]);
 
   useEffect(() => {
     return () => {
@@ -1548,17 +1491,6 @@ while ($true) {
             }`}
           >
             Программы и браузеры
-          </button>
-          <button
-            type="button"
-            onClick={() => setSubTab('moderation')}
-            className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
-              subTab === 'moderation'
-                ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-white shadow-sm'
-                : 'text-slate-600 dark:text-slate-400'
-            }`}
-          >
-            Микрофон и фильтр лексики
           </button>
         </div>
 
@@ -2293,13 +2225,6 @@ while ($true) {
                   <Download className="w-3.5 h-3.5" />
                   <span>{batchLauncherBusy ? 'Подготовка...' : 'Открыть все 3 (.bat)'}</span>
                 </button>
-                <button
-                  type="button"
-                  onClick={() => setSubTab('moderation')}
-                  className="h-9 px-3 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 text-xs font-medium whitespace-nowrap"
-                >
-                  Открыть по отдельности
-                </button>
               </div>
             </div>
           </section>
@@ -2308,7 +2233,7 @@ while ($true) {
       )}
 
       {/* SUBTAB 3: LIVE MICROPHONE PROFANITY MONITOR & SAFE PENALTY ACTIONS */}
-      {subTab === 'moderation' && (
+      {false && (
         <div className="grid grid-cols-1 xl:grid-cols-12 gap-6">
           <section className="xl:col-span-6 space-y-6">
             {/* Live Browser Microphone Speech Monitor */}
@@ -2514,7 +2439,7 @@ while ($true) {
                   </button>
 
                   <a
-                    href={handoffLaunchUrl || `${safeMicOrigin}/?tab=policies&subtab=moderation&autostart=1`}
+                    href={handoffLaunchUrl || `${safeMicOrigin}/?tab=policies&subtab=restrictions`}
                     target="_blank"
                     rel="noopener noreferrer"
                     onMouseEnter={() => {
@@ -2588,7 +2513,7 @@ while ($true) {
                         <a
                           href={
                             browserHandoffUrls?.chrome ||
-                            `${safeMicOrigin}/?tab=policies&subtab=moderation&autostart=1`
+                            `${safeMicOrigin}/?tab=policies&subtab=restrictions`
                           }
                           target="_blank"
                           rel="noopener noreferrer"
@@ -2637,7 +2562,7 @@ while ($true) {
                         <a
                           href={
                             browserHandoffUrls?.firefox ||
-                            `${safeMicOrigin}/?tab=policies&subtab=moderation&autostart=1`
+                            `${safeMicOrigin}/?tab=policies&subtab=restrictions`
                           }
                           target="_blank"
                           rel="noopener noreferrer"
@@ -2964,12 +2889,12 @@ while ($true) {
               {modFeedback && (
                 <div
                   className={`p-3 rounded-lg border text-xs ${
-                    modFeedback.type === 'ok'
+                    modFeedback?.type === 'ok'
                       ? 'border-emerald-200 dark:border-emerald-900/60 bg-emerald-50 dark:bg-emerald-950/30 text-emerald-700 dark:text-emerald-300'
                       : 'border-red-200 dark:border-red-900/60 bg-red-50 dark:bg-red-950/30 text-red-700 dark:text-red-300'
                   }`}
                 >
-                  {modFeedback.text}
+                  {modFeedback?.text}
                 </div>
               )}
             </form>

@@ -911,18 +911,22 @@ export async function moveClientSessionHost(params: {
 }
 
 export async function fetchLocalTelemetry(token: string): Promise<LocalHardwareTelemetry[]> {
-  try {
-    const response = await fetch('/api/telemetry/hosts', {
-      headers: {
-        Authorization: `Bearer ${token}`,
-      },
-    });
-    if (!response.ok) return [];
-    const payload = (await response.json()) as {items?: LocalHardwareTelemetry[]};
-    return Array.isArray(payload.items) ? payload.items : [];
-  } catch {
-    return [];
+  const response = await fetch('/api/telemetry/hosts', {
+    headers: {
+      Authorization: `Bearer ${token}`,
+    },
+  });
+  const payload = (await response.json()) as {
+    items?: LocalHardwareTelemetry[];
+    error?: string;
+  };
+  if (!response.ok) {
+    throw new Error(payload.error || `Не удалось загрузить телеметрию (HTTP ${response.status}).`);
   }
+  if (!Array.isArray(payload.items)) {
+    throw new Error('Сервер вернул некорректный список телеметрии.');
+  }
+  return payload.items;
 }
 
 export interface GraphQLTemplate {

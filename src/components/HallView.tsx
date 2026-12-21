@@ -233,6 +233,7 @@ export const HallView: React.FC<HallViewProps> = ({
   const [localTelemetryMap, setLocalTelemetryMap] = useState<Record<string, LocalHardwareTelemetry>>({});
   const [telemetryAutoRefresh, setTelemetryAutoRefresh] = useState(true);
   const [lastTelemetrySync, setLastTelemetrySync] = useState('');
+  const [telemetryError, setTelemetryError] = useState<string | null>(null);
 
   // Action drawer states
   const [drawerTab, setDrawerTab] = useState<'remote' | 'rules' | 'session' | 'access' | 'booking' | 'note'>('remote');
@@ -250,6 +251,7 @@ export const HallView: React.FC<HallViewProps> = ({
   const [hostDetail, setHostDetail] = useState<HostDetail | null>(null);
   const [hostEvents, setHostEvents] = useState<HostEventItem[]>([]);
   const [detailLoading, setDetailLoading] = useState(false);
+  const [detailError, setDetailError] = useState<string | null>(null);
   const [liveAutoRefresh, setLiveAutoRefresh] = useState(true);
   const [lastDetailSync, setLastDetailSync] = useState('');
   const [remoteMessageText, setRemoteMessageText] = useState('Администратор: проверьте соблюдение правил клуба.');
@@ -333,24 +335,31 @@ export const HallView: React.FC<HallViewProps> = ({
   }, [filteredHosts]);
 
   const loadLocalTelemetryData = useCallback(async () => {
-    const items = await fetchLocalTelemetry(session.accessToken);
-    const next: Record<string, LocalHardwareTelemetry> = {};
-    for (const item of items) {
-      if (item.hostId) {
-        next[`id:${item.hostId}`] = item;
+    setTelemetryError(null);
+    try {
+      const items = await fetchLocalTelemetry(session.accessToken);
+      const next: Record<string, LocalHardwareTelemetry> = {};
+      for (const item of items) {
+        if (item.hostId) {
+          next[`id:${item.hostId}`] = item;
+        }
+        if (item.hostAlias) {
+          next[`alias:${item.hostAlias.toLowerCase()}`] = item;
+        }
       }
-      if (item.hostAlias) {
-        next[`alias:${item.hostAlias.toLowerCase()}`] = item;
-      }
+      setLocalTelemetryMap(next);
+      setLastTelemetrySync(
+        new Date().toLocaleTimeString('ru-RU', {
+          hour: '2-digit',
+          minute: '2-digit',
+          second: '2-digit',
+        })
+      );
+    } catch (err) {
+      setTelemetryError(
+        err instanceof Error ? err.message : 'Не удалось загрузить данные агента мониторинга.'
+      );
     }
-    setLocalTelemetryMap(next);
-    setLastTelemetrySync(
-      new Date().toLocaleTimeString('ru-RU', {
-        hour: '2-digit',
-        minute: '2-digit',
-        second: '2-digit',
-      })
-    );
   }, [session.accessToken]);
 
   useEffect(() => {
@@ -442,6 +451,7 @@ export const HallView: React.FC<HallViewProps> = ({
   const loadSelectedHostLive = useCallback(
     async (hostId: number) => {
       setDetailLoading(true);
+      setDetailError(null);
       try {
         const [detail, events] = await Promise.all([
           fetchHostDetails(session.accessToken, session.endpointKey, hostId),
@@ -459,8 +469,10 @@ export const HallView: React.FC<HallViewProps> = ({
             second: '2-digit',
           })
         );
-      } catch {
-        // Fallback to hostsOverview data already loaded
+      } catch (err) {
+        setDetailError(
+          err instanceof Error ? err.message : 'Не удалось обновить состояние станции.'
+        );
       } finally {
         setDetailLoading(false);
       }
@@ -1282,6 +1294,15 @@ Write-Host "Правила для ${alias} обновлены."
             </div>
           </div>
 
+          {telemetryError && (
+            <div
+              role="alert"
+              className="mx-4 mt-4 p-3 rounded-lg border border-red-200 dark:border-red-900/60 bg-red-50 dark:bg-red-950/30 text-xs text-red-700 dark:text-red-300"
+            >
+              Не удалось обновить данные агента мониторинга: {telemetryError}
+            </div>
+          )}
+
           <div className="overflow-x-auto">
             <table className="w-full text-left border-collapse text-xs">
               <thead>
@@ -1620,6 +1641,15 @@ Write-Host "Правила для ${alias} обновлены."
                     </button>
                   </div>
                 </div>
+
+                {detailError && (
+                  <div
+                    role="alert"
+                    className="p-3 rounded-lg border border-red-200 dark:border-red-900/60 bg-red-50 dark:bg-red-950/30 text-xs text-red-700 dark:text-red-300"
+                  >
+                    Не удалось обновить мониторинг ПК: {detailError}
+                  </div>
+                )}
 
                 {/* Live PC Activity Telemetry Strip */}
                 {(() => {
