@@ -2,26 +2,16 @@ import React, {useEffect, useMemo, useRef, useState} from 'react';
 import {
   CheckSquare,
   Download,
-  Lock,
-  MonitorOff,
   Plus,
-  Power,
-  Send,
-  ShieldAlert,
   Trash2,
-  Wrench,
 } from 'lucide-react';
 import {VoiceModerationPanel} from './VoiceModerationPanel';
 import {
   createHandoffFromSession,
-  sendHostPenalty,
   sendHostsCommand,
-  sendWakeHosts,
-  setHostServiceMode,
 } from '../lib/smartshellApi';
 import type {
   AuthSession,
-  HostCommandAction,
   HostCommandTemplate,
   HostOverview,
   HostRuleProfile,
@@ -68,21 +58,11 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
   initialSubTab,
   onRefreshHosts,
 }) => {
-  const [subTab, setSubTab] = useState<'restrictions' | 'remote'>(
-    initialSubTab === 'restrictions' ? 'restrictions' : 'remote'
-  );
+  const [subTab] = useState<'restrictions'>('restrictions');
 
   // Shared Target Scope: all PCs, online PCs, or manual per-PC selection
   const [scopeMode, setScopeMode] = useState<'all' | 'online' | 'custom'>('all');
   const [customHostIds, setCustomHostIds] = useState<number[]>([]);
-
-  // Remote commands & penalty state
-  const [messageText, setMessageText] = useState('Предупреждение администратора: соблюдайте правила клуба.');
-  const [penaltySeconds, setPenaltySeconds] = useState(5);
-  const [selectedAction, setSelectedAction] = useState<HostCommandAction>('SHOW_MESSAGE');
-  const [runParam, setRunParam] = useState('');
-  const [cmdLoading, setCmdLoading] = useState(false);
-  const [cmdFeedback, setCmdFeedback] = useState<{type: 'ok' | 'err'; text: string} | null>(null);
 
   // Restrictions & automatic permissions builder state
   const [blockInstallers, setBlockInstallers] = useState(true);
@@ -200,202 +180,6 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
       });
     } finally {
       setRulesApplyLoading(false);
-    }
-  };
-
-  const handleApplyPenalty = async (seconds: number) => {
-    if (!session) {
-      setCmdFeedback({type: 'err', text: 'Войдите в аккаунт администратора SmartShell, чтобы управлять станциями.'});
-      return;
-    }
-    if (effectiveHostIds.length === 0) {
-      setCmdFeedback({type: 'err', text: 'Нет выбранных станций для применения команды.'});
-      return;
-    }
-
-    setCmdLoading(true);
-    setCmdFeedback(null);
-    try {
-      for (const hostId of effectiveHostIds) {
-        await sendHostPenalty({
-          token: session.accessToken,
-          endpointKey: session.endpointKey,
-          hostId,
-          seconds,
-        });
-      }
-      setCmdFeedback({
-        type: 'ok',
-        text: `Штрафная блокировка на ${seconds} сек. применена (${scopeSummaryLabel}).`,
-      });
-      onRefreshHosts();
-    } catch (err) {
-      setCmdFeedback({
-        type: 'err',
-        text: err instanceof Error ? err.message : 'Ошибка отправки штрафа SmartShell.',
-      });
-    } finally {
-      setCmdLoading(false);
-    }
-  };
-
-  const handleQuickShellAction = async (
-    action: 'ALLOW_ADMIN_MODE' | 'DISABLE_SHELL',
-    label: string
-  ) => {
-    if (!session) {
-      setCmdFeedback({type: 'err', text: 'Требуется вход в аккаунт администратора SmartShell.'});
-      return;
-    }
-    if (effectiveHostIds.length === 0) {
-      setCmdFeedback({type: 'err', text: 'Нет выбранных станций для выполнения действия.'});
-      return;
-    }
-    setCmdLoading(true);
-    setCmdFeedback(null);
-    try {
-      const count = await sendHostsCommand({
-        token: session.accessToken,
-        endpointKey: session.endpointKey,
-        hostIds: effectiveHostIds,
-        action,
-      });
-      setCmdFeedback({
-        type: 'ok',
-        text: `${label} отправлено на станций: ${count}.`,
-      });
-      onRefreshHosts();
-    } catch (err) {
-      setCmdFeedback({
-        type: 'err',
-        text: err instanceof Error ? err.message : 'Ошибка отправки команды SmartShell.',
-      });
-    } finally {
-      setCmdLoading(false);
-    }
-  };
-
-  const handleQuickPowerAction = async (mode: 'WAKE' | 'SHUTDOWN') => {
-    if (!session) {
-      setCmdFeedback({type: 'err', text: 'Требуется вход в аккаунт администратора SmartShell.'});
-      return;
-    }
-    if (effectiveHostIds.length === 0) {
-      setCmdFeedback({type: 'err', text: 'Нет выбранных станций для управления питанием.'});
-      return;
-    }
-    setCmdLoading(true);
-    setCmdFeedback(null);
-    try {
-      if (mode === 'WAKE') {
-        await sendWakeHosts({
-          token: session.accessToken,
-          endpointKey: session.endpointKey,
-          hostIds: effectiveHostIds,
-        });
-        setCmdFeedback({
-          type: 'ok',
-          text: `Wake-on-LAN сигнал включения отправлен (${scopeSummaryLabel}).`,
-        });
-      } else {
-        const count = await sendHostsCommand({
-          token: session.accessToken,
-          endpointKey: session.endpointKey,
-          hostIds: effectiveHostIds,
-          action: 'SHUTDOWN',
-        });
-        setCmdFeedback({
-          type: 'ok',
-          text: `Команда выключения (SHUTDOWN) отправлена на станций: ${count}.`,
-        });
-      }
-      onRefreshHosts();
-    } catch (err) {
-      setCmdFeedback({
-        type: 'err',
-        text: err instanceof Error ? err.message : 'Ошибка управления питанием станций.',
-      });
-    } finally {
-      setCmdLoading(false);
-    }
-  };
-
-  const handleBulkServiceMode = async (enableService: boolean) => {
-    if (!session) {
-      setCmdFeedback({type: 'err', text: 'Требуется вход в аккаунт администратора SmartShell.'});
-      return;
-    }
-    if (effectiveHostIds.length === 0) {
-      setCmdFeedback({type: 'err', text: 'Нет выбранных станций.'});
-      return;
-    }
-    setCmdLoading(true);
-    setCmdFeedback(null);
-    try {
-      for (const hostId of effectiveHostIds) {
-        await setHostServiceMode({
-          token: session.accessToken,
-          endpointKey: session.endpointKey,
-          hostId,
-          value: enableService,
-        });
-      }
-      setCmdFeedback({
-        type: 'ok',
-        text: enableService
-          ? `Режим обслуживания включён (${scopeSummaryLabel}).`
-          : `Режим обслуживания снят (${scopeSummaryLabel}).`,
-      });
-      onRefreshHosts();
-    } catch (err) {
-      setCmdFeedback({
-        type: 'err',
-        text: err instanceof Error ? err.message : 'Ошибка изменения режима обслуживания.',
-      });
-    } finally {
-      setCmdLoading(false);
-    }
-  };
-
-  const handleSendCommand = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!session) {
-      setCmdFeedback({type: 'err', text: 'Требуется вход в аккаунт администратора SmartShell.'});
-      return;
-    }
-    if (effectiveHostIds.length === 0) {
-      setCmdFeedback({type: 'err', text: 'Выберите хотя бы одну станцию или режим «Все ПК».'});
-      return;
-    }
-
-    const paramToUse =
-      selectedAction === 'SHOW_MESSAGE'
-        ? messageText
-        : selectedAction === 'RUN'
-          ? runParam
-          : undefined;
-
-    setCmdLoading(true);
-    setCmdFeedback(null);
-    try {
-      const count = await sendHostsCommand({
-        token: session.accessToken,
-        endpointKey: session.endpointKey,
-        hostIds: effectiveHostIds,
-        action: selectedAction,
-        param: paramToUse,
-      });
-      setCmdFeedback({
-        type: 'ok',
-        text: `Команда ${selectedAction} поставлена в очередь для ${count} станций.`,
-      });
-    } catch (err) {
-      setCmdFeedback({
-        type: 'err',
-        text: err instanceof Error ? err.message : 'Ошибка выполнения команды SmartShell.',
-      });
-    } finally {
-      setCmdLoading(false);
     }
   };
 
@@ -1044,42 +828,15 @@ Write-Host "Активных правил белого списка:" $allowedLi
   };
 
   useEffect(() => {
-    if (subTab === 'restrictions') {
-      void refreshHandoffLaunchUrl();
-    }
-  }, [subTab, session?.accessToken, safeMicOrigin]);
-
-  useEffect(() => {
-    setSubTab(initialSubTab === 'restrictions' ? 'restrictions' : 'remote');
-  }, [initialSubTab]);
+    void refreshHandoffLaunchUrl();
+  }, [session?.accessToken, safeMicOrigin]);
 
   return (
     <div className="space-y-6">
-      {/* Sub-tabs + Target Scope Selector */}
+      {/* Header + Target Scope Selector */}
       <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 pb-3 border-b border-slate-200 dark:border-slate-800">
-        <div className="flex flex-wrap items-center gap-1 p-1 rounded-lg bg-slate-100 dark:bg-[#111827] border border-slate-200 dark:border-slate-800">
-          <button
-            type="button"
-            onClick={() => setSubTab('remote')}
-            className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
-              subTab === 'remote'
-                ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-white shadow-sm'
-                : 'text-slate-600 dark:text-slate-400'
-            }`}
-          >
-            Команды и доступ
-          </button>
-          <button
-            type="button"
-            onClick={() => setSubTab('restrictions')}
-            className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
-              subTab === 'restrictions'
-                ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-white shadow-sm'
-                : 'text-slate-600 dark:text-slate-400'
-            }`}
-          >
-            Программы и браузеры
-          </button>
+        <div className="text-xs text-slate-500 dark:text-slate-400">
+          Сценарии ограничений Windows, разрешений браузеров и голосовой модерации. Оперативное управление ПК находится во вкладке <span className="font-medium text-slate-900 dark:text-white">«Зал и ПК»</span>.
         </div>
 
         {/* Global Target Scope Switcher */}
@@ -1123,8 +880,8 @@ Write-Host "Активных правил белого списка:" $allowedLi
         </div>
       </div>
 
-      {/* Per-PC Selection Strip (shown when scopeMode === 'custom' or in remote tab) */}
-      {(scopeMode === 'custom' || subTab === 'remote') && (
+      {/* Per-PC Selection Strip (shown when scopeMode === 'custom') */}
+      {scopeMode === 'custom' && (
         <section className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] p-4 space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2 text-xs font-semibold text-slate-900 dark:text-white">
@@ -1166,10 +923,7 @@ Write-Host "Активных правил белого списка:" $allowedLi
           ) : (
             <div className="grid grid-cols-2 sm:grid-cols-4 md:grid-cols-6 lg:grid-cols-8 gap-2 max-h-40 overflow-y-auto">
               {hosts.map((host) => {
-                const isIncluded =
-                  scopeMode === 'all' ||
-                  (scopeMode === 'online' && Boolean(host.online)) ||
-                  (scopeMode === 'custom' && customHostIds.includes(host.id));
+                const isIncluded = customHostIds.includes(host.id);
 
                 return (
                   <button
@@ -1196,254 +950,7 @@ Write-Host "Активных правил белого списка:" $allowedLi
         </section>
       )}
 
-      {/* SUBTAB 1: LIVE SMARTSHELL COMMANDS & PENALTY */}
-      {subTab === 'remote' && (
-        <div className="grid grid-cols-1 xl:grid-cols-12 gap-6">
-          <section className="xl:col-span-6 space-y-6">
-            <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] p-6 space-y-4">
-              <div className="flex items-center gap-2">
-                <ShieldAlert className="w-4 h-4 text-blue-500" />
-                <h3 className="text-base font-semibold text-slate-900 dark:text-white">
-                  Режим администратора, рабочий стол и сервис
-                </h3>
-              </div>
-              <p className="text-xs text-slate-500 dark:text-slate-400">
-                Применяется сразу ко всем выбранным выше станциям ({scopeSummaryLabel}).
-              </p>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <button
-                  type="button"
-                  disabled={cmdLoading}
-                  onClick={() =>
-                    void handleQuickShellAction(
-                      'ALLOW_ADMIN_MODE',
-                      'Включение высокого доступа (ALLOW_ADMIN_MODE)'
-                    )
-                  }
-                  className="h-10 px-4 rounded-lg bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white text-xs font-medium inline-flex items-center justify-center gap-2"
-                >
-                  <ShieldAlert className="w-4 h-4" />
-                  <span>Запустить с высоким доступом</span>
-                </button>
-                <button
-                  type="button"
-                  disabled={cmdLoading}
-                  onClick={() =>
-                    void handleQuickShellAction(
-                      'DISABLE_SHELL',
-                      'Выход на рабочий стол (DISABLE_SHELL)'
-                    )
-                  }
-                  className="h-10 px-4 rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-60 text-slate-900 dark:text-white text-xs font-medium inline-flex items-center justify-center gap-2"
-                >
-                  <MonitorOff className="w-4 h-4" />
-                  <span>Выйти на рабочий стол</span>
-                </button>
-                <button
-                  type="button"
-                  disabled={cmdLoading}
-                  onClick={() => void handleBulkServiceMode(true)}
-                  className="h-9 px-3 rounded-lg border border-slate-200 dark:border-slate-800 hover:bg-slate-50 dark:hover:bg-slate-800 text-xs font-medium inline-flex items-center justify-center gap-2"
-                >
-                  <Wrench className="w-3.5 h-3.5 text-amber-500" />
-                  <span>Перевести в обслуживание</span>
-                </button>
-                <button
-                  type="button"
-                  disabled={cmdLoading}
-                  onClick={() => void handleBulkServiceMode(false)}
-                  className="h-9 px-3 rounded-lg border border-slate-200 dark:border-slate-800 hover:bg-slate-50 dark:hover:bg-slate-800 text-xs font-medium inline-flex items-center justify-center gap-2"
-                >
-                  <Wrench className="w-3.5 h-3.5 text-emerald-500" />
-                  <span>Снять обслуживание</span>
-                </button>
-                <button
-                  type="button"
-                  disabled={cmdLoading}
-                  onClick={() => void handleQuickPowerAction('WAKE')}
-                  className="h-9 px-3 rounded-lg border border-emerald-200 dark:border-emerald-800 text-emerald-700 dark:text-emerald-400 hover:bg-emerald-50 dark:hover:bg-emerald-950/30 disabled:opacity-60 text-xs font-medium inline-flex items-center justify-center gap-2"
-                >
-                  <Power className="w-3.5 h-3.5" />
-                  <span>Включить ПК (WoL)</span>
-                </button>
-                <button
-                  type="button"
-                  disabled={cmdLoading}
-                  onClick={() => void handleQuickPowerAction('SHUTDOWN')}
-                  className="h-9 px-3 rounded-lg border border-red-200 dark:border-red-800 text-red-700 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30 disabled:opacity-60 text-xs font-medium inline-flex items-center justify-center gap-2"
-                >
-                  <Power className="w-3.5 h-3.5" />
-                  <span>Выключить ПК</span>
-                </button>
-              </div>
-              {cmdFeedback && (
-                <div
-                  className={`p-3 rounded-lg border text-xs ${
-                    cmdFeedback.type === 'ok'
-                      ? 'border-emerald-200 dark:border-emerald-900/60 bg-emerald-50 dark:bg-emerald-950/30 text-emerald-700 dark:text-emerald-300'
-                      : 'border-red-200 dark:border-red-900/60 bg-red-50 dark:bg-red-950/30 text-red-700 dark:text-red-300'
-                  }`}
-                >
-                  {cmdFeedback.text}
-                </div>
-              )}
-            </div>
-
-            <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] p-6 space-y-4">
-              <div className="flex items-center gap-2">
-                <Lock className="w-4 h-4 text-amber-500" />
-                <h3 className="text-base font-semibold text-slate-900 dark:text-white">
-                  Штрафная блокировка станции (penaltyHost)
-                </h3>
-              </div>
-              <p className="text-xs text-slate-500 dark:text-slate-400">
-                Блокирует экран и клавиатуру/мышь на выбранное количество секунд ({scopeSummaryLabel}).
-              </p>
-
-              <div className="flex flex-wrap items-center gap-2">
-                {[5, 15, 30, 60].map((sec) => (
-                  <button
-                    key={sec}
-                    type="button"
-                    disabled={cmdLoading}
-                    onClick={() => void handleApplyPenalty(sec)}
-                    className="px-3 py-2 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 hover:border-amber-500 hover:text-amber-600 dark:hover:text-amber-400 font-mono tabular-nums whitespace-nowrap"
-                  >
-                    Блок {sec} сек
-                  </button>
-                ))}
-                <div className="flex items-center gap-2 ml-auto">
-                  <input
-                    type="number"
-                    min={1}
-                    max={3600}
-                    value={penaltySeconds}
-                    onChange={(e) => setPenaltySeconds(Math.max(1, Number(e.target.value) || 5))}
-                    className="w-20 h-9 px-2.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0B0F17] text-xs font-mono tabular-nums"
-                  />
-                  <button
-                    type="button"
-                    disabled={cmdLoading}
-                    onClick={() => void handleApplyPenalty(penaltySeconds)}
-                    className="h-9 px-3 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-xs font-medium whitespace-nowrap"
-                  >
-                    Заблокировать
-                  </button>
-                </div>
-              </div>
-            </div>
-          </section>
-
-          <section className="xl:col-span-6">
-            <form
-              onSubmit={handleSendCommand}
-              className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] p-6 space-y-4"
-            >
-              <h3 className="text-base font-semibold text-slate-900 dark:text-white">
-                Удалённая команда (createCommands)
-              </h3>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                <div>
-                  <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
-                    Действие
-                  </label>
-                  <select
-                    value={selectedAction}
-                    onChange={(e) => setSelectedAction(e.target.value as HostCommandAction)}
-                    className="w-full h-10 px-3 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0B0F17] text-xs"
-                  >
-                    <option value="SHOW_MESSAGE">Показать сообщение (SHOW_MESSAGE)</option>
-                    <option value="RUN">Запустить шаблон / команду (RUN)</option>
-                    <option value="REBOOT">Перезагрузить ПК (REBOOT)</option>
-                    <option value="LOGOFF">Завершить сеанс Windows (LOGOFF)</option>
-                    <option value="SHUTDOWN">Выключить ПК (SHUTDOWN)</option>
-                    <option value="ALLOW_ADMIN_MODE">Режим администратора (ALLOW_ADMIN_MODE)</option>
-                    <option value="DISABLE_SHELL">Отключить оболочку (DISABLE_SHELL)</option>
-                  </select>
-                </div>
-
-                {selectedAction === 'RUN' && templates.length > 0 && (
-                  <div>
-                    <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
-                      Шаблон команды клуба
-                    </label>
-                    <select
-                      onChange={(e) => setRunParam(e.target.value)}
-                      defaultValue=""
-                      className="w-full h-10 px-3 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0B0F17] text-xs"
-                    >
-                      <option value="">Выберите шаблон...</option>
-                      {templates.map((t) => (
-                        <option key={t.id} value={String(t.id)}>
-                          {t.title} ({t.path})
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                )}
-              </div>
-
-              {selectedAction === 'SHOW_MESSAGE' && (
-                <div>
-                  <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
-                    Текст сообщения на экран игрока
-                  </label>
-                  <input
-                    type="text"
-                    required
-                    value={messageText}
-                    onChange={(e) => setMessageText(e.target.value)}
-                    className="w-full h-10 px-3 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0B0F17] text-xs"
-                  />
-                </div>
-              )}
-
-              {selectedAction === 'RUN' && (
-                <div>
-                  <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
-                    Параметр (ID шаблона или путь/команда)
-                  </label>
-                  <input
-                    type="text"
-                    required
-                    value={runParam}
-                    onChange={(e) => setRunParam(e.target.value)}
-                    placeholder="Укажите ID шаблона из SmartShell или параметр"
-                    className="w-full h-10 px-3 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0B0F17] text-xs font-mono"
-                  />
-                </div>
-              )}
-
-              {cmdFeedback && (
-                <div
-                  className={`p-3 rounded-lg border text-xs ${
-                    cmdFeedback.type === 'ok'
-                      ? 'border-emerald-200 dark:border-emerald-900/60 bg-emerald-50 dark:bg-emerald-950/30 text-emerald-700 dark:text-emerald-300'
-                      : 'border-red-200 dark:border-red-900/60 bg-red-50 dark:bg-red-950/30 text-red-700 dark:text-red-300'
-                  }`}
-                >
-                  {cmdFeedback.text}
-                </div>
-              )}
-
-              <button
-                type="submit"
-                disabled={cmdLoading}
-                className="h-10 px-4 rounded-lg bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white text-xs font-medium inline-flex items-center gap-2"
-              >
-                <Send className="w-3.5 h-3.5" />
-                <span>
-                  {cmdLoading ? 'Отправка...' : `Отправить (${scopeSummaryLabel})`}
-                </span>
-              </button>
-            </form>
-          </section>
-        </div>
-      )}
-
-      {/* SUBTAB 2: RESTRICTIONS, PER-PC RULE SWITCHES & BROWSER LOCKS */}
+      {/* RESTRICTIONS, PER-PC RULE SWITCHES & BROWSER LOCKS */}
       {subTab === 'restrictions' && (
         <div className="space-y-6">
           {/* Per-PC Rule Toggles & Apply Panel */}

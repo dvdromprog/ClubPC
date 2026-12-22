@@ -10,7 +10,14 @@ import type {
   HostGroup,
   HostOverview,
   LocalHardwareTelemetry,
+  SberConfigStatus,
+  SberOrderResponse,
+  SberOrderStatusResponse,
+  SbpTransactionResult,
   ServiceItem,
+  SmartShellPaymentItemType,
+  SmartShellPaymentMethod,
+  SmartShellPaymentResult,
 } from '../types/smartshell';
 
 export interface GraphQLResponse<T> {
@@ -1083,3 +1090,210 @@ export const GRAPHQL_TEMPLATES: GraphQLTemplate[] = [
     variables: '{}',
   },
 ];
+
+// -----------------------------------------------------------------------------
+// Sber QR & SmartShell Payments
+// -----------------------------------------------------------------------------
+
+export async function fetchSberConfigStatus(session: AuthSession): Promise<SberConfigStatus> {
+  const response = await fetch('/api/payments/sber/config', {
+    headers: {Authorization: `Bearer ${session.accessToken}`},
+  });
+  const data = (await response.json()) as SberConfigStatus & {error?: string};
+  if (!response.ok) {
+    throw new Error(data.error || 'Не удалось проверить настройки Сбер QR.');
+  }
+  return {
+    acquiringConfigured: Boolean(data.acquiringConfigured),
+    merchantUrlConfigured: Boolean(data.merchantUrlConfigured),
+    merchantUrl: data.merchantUrl,
+  };
+}
+
+export async function createSberQrPayment(
+  session: AuthSession,
+  params: {amount: number; description: string}
+): Promise<SberOrderResponse> {
+  const response = await fetch('/api/payments/sber/create', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${session.accessToken}`,
+    },
+    body: JSON.stringify(params),
+  });
+  const data = (await response.json()) as SberOrderResponse & {error?: string};
+  if (!response.ok || !data.qrPayload) {
+    throw new Error(data.error || 'Не удалось сформировать QR-код Сбер.');
+  }
+  return data;
+}
+
+export async function checkSberQrStatus(
+  session: AuthSession,
+  orderId: string
+): Promise<SberOrderStatusResponse> {
+  const response = await fetch(`/api/payments/sber/status/${encodeURIComponent(orderId)}`, {
+    headers: {Authorization: `Bearer ${session.accessToken}`},
+  });
+  const data = (await response.json()) as SberOrderStatusResponse & {error?: string};
+  if (!response.ok) {
+    throw new Error(data.error || 'Не удалось проверить статус оплаты Сбер.');
+  }
+  return data;
+}
+
+export async function createSmartShellSbpTransaction(params: {
+  token: string;
+  endpointKey: EndpointKey;
+  companyId: number;
+  amount: number;
+  phone?: string;
+}): Promise<SbpTransactionResult> {
+  const phoneField = params.phone?.trim()
+    ? `phone: ${JSON.stringify(params.phone.trim())}`
+    : '';
+  const mutation = `
+    mutation createSbpTransaction {
+      createPaymentTransaction(
+        type: MANAGER
+        input: {
+          company_id: ${Math.trunc(params.companyId)}
+          service: SBP
+          amount: ${params.amount}
+          return_format: LINK
+          ${phoneField}
+        }
+      ) {
+        id
+        status
+        amount
+        sum
+        label
+        additional {
+          public_id
+          data
+        }
+      }
+    }
+  `;
+
+  const res = await executeGraphQL<{createPaymentTransaction?: SbpTransactionResult}>({
+    token: params.token,
+    endpointKey: params.endpointKey,
+    query: mutation,
+  });
+
+  const err = getFirstErrorMessage(res);
+  if (err) {
+    throw new Error(err);
+  }
+  if (!res.data?.createPaymentTransaction) {
+    throw new Error('SmartShell не вернул данные транзакции СБП.');
+  }
+  return res.data.createPaymentTransaction;
+}
+
+export async function fetchPaymentTransactionStatus(params: {
+  token: string;
+  endpointKey: EndpointKey;
+  id: string;
+}): Promise<SbpTransactionResult | null> {
+  const query = `
+    query paymentTransaction {
+      paymentTransaction(id: ${JSON.stringify(params.id)}) {
+        id
+        status
+        amount
+        sum
+        label
+        additional {
+          public_id
+          data
+        }
+      }
+    }
+  `;
+  const res = await executeGraphQL<{paymentTransaction?: SbpTransactionResult | null}>({
+    token: params.token,
+    endpointKey: params.endpointKey,
+    query,
+  });
+  const err = getFirstErrorMessage(res);
+  if (err) {
+    throw new Error(err);
+  }
+  return res.data?.paymentTransaction ?? null;
+}
+
+export async function createSmartShellPayment(params: {
+  token: string;
+  endpointKey: EndpointKey;
+  method: SmartShellPaymentMethod;
+  itemType: SmartShellPaymentItemType;
+  sum: number;
+  entityId?: number;
+  clientUuid?: string;
+  comment?: string;
+  externalId?: string;
+  externalMethod?: string;
+  idempotencyKey?: string;
+}): Promise<SmartShellPaymentResult> {
+  const entityField =
+    params.itemType === 'DEPOSIT'
+      ? ''
+      : params.entityId && Number.isInteger(params.entityId)
+        ? `id: ${params.entityId}`
+        : '';
+  const clientField = params.clientUuid?.trim()
+    ? `client_uuid: ${JSON.stringify(params.clientUuid.trim())}`
+    : '';
+  const commentField = params.comment?.trim()
+    ? `comment: ${JSON.stringify(params.comment.trim())}`
+    : '';
+  const idemField = params.idempotencyKey?.trim()
+    ? `idempotency_key: ${JSON.stringify(params.idempotencyKey.trim())}`
+    : '';
+  const extField = params.externalId?.trim()
+    ? `external_data: { external_id: ${JSON.stringify(params.externalId.trim())}, external_method: ${JSON.stringify(params.externalMethod || 'SBER_QR')} }`
+    : '';
+
+  const mutation = `
+    mutation createPayment {
+      createPayment(input: {
+        method: ${params.method}
+        ${clientField}
+        ${commentField}
+        ${idemField}
+        ${extField}
+        items: [{
+          type: ${params.itemType}
+          ${entityField}
+          amount: 1
+          sum: ${params.sum}
+        }]
+      }) {
+        id
+        sum
+        payment_method
+        created_at
+      }
+    }
+  `;
+
+  const res = await executeGraphQL<{createPayment?: SmartShellPaymentResult}>({
+    token: params.token,
+    endpointKey: params.endpointKey,
+    query: mutation,
+  });
+
+  const err = getFirstErrorMessage(res);
+  if (err) {
+    throw new Error(err);
+  }
+  if (!res.data?.createPayment) {
+    throw new Error('SmartShell не подтвердил проведение платежа.');
+  }
+  return res.data.createPayment;
+}
+

@@ -89,6 +89,272 @@ const verifiedTokenCache = new Map<string, number>();
 const voiceAgentTokens = new Map<string, VoiceAgentToken>();
 const voiceModerationEvents: VoiceModerationEvent[] = [];
 
+interface RemoteAgentToken {
+  hostId: number;
+  expiresAt: number | null;
+  lastSeenAt: number;
+  persistent?: boolean;
+}
+
+type RemoteHotkey =
+  | 'ctrl_alt_del'
+  | 'task_mgr'
+  | 'alt_tab'
+  | 'esc'
+  | 'enter'
+  | 'win'
+  | 'backspace'
+  | 'tab'
+  | 'space'
+  | 'up'
+  | 'down'
+  | 'left'
+  | 'right';
+
+type RemoteControlCommand =
+  | {id: string; type: 'mouse_move'; x: number; y: number; ts: number}
+  | {id: string; type: 'mouse_click'; x: number; y: number; button: 'left' | 'right' | 'middle'; ts: number}
+  | {id: string; type: 'mouse_dblclick'; x: number; y: number; ts: number}
+  | {id: string; type: 'mouse_wheel'; delta: number; ts: number}
+  | {id: string; type: 'hotkey'; key: RemoteHotkey; ts: number}
+  | {id: string; type: 'text'; text: string; ts: number};
+
+interface RemoteSessionEntry {
+  hostId: number;
+  frameDataUrl: string;
+  width: number;
+  height: number;
+  updatedAt: number;
+  commandQueue: RemoteControlCommand[];
+}
+
+const remoteAgentTokens = new Map<string, RemoteAgentToken>();
+const remoteSessions = new Map<number, RemoteSessionEntry>();
+const REMOTE_TOKENS_FILE = path.resolve(__dirname, 'data', 'remote-agents.json');
+
+function loadRemoteAgentTokens() {
+  try {
+    if (!fs.existsSync(REMOTE_TOKENS_FILE)) return;
+    const raw = fs.readFileSync(REMOTE_TOKENS_FILE, 'utf8');
+    const parsed = JSON.parse(raw) as Array<{
+      hash?: unknown;
+      hostId?: unknown;
+      expiresAt?: unknown;
+      persistent?: unknown;
+    }>;
+    if (!Array.isArray(parsed)) return;
+    const now = Date.now();
+    for (const item of parsed) {
+      if (
+        typeof item?.hash === 'string' &&
+        /^[a-f0-9]{64}$/.test(item.hash) &&
+        Number.isInteger(Number(item.hostId)) &&
+        Number(item.hostId) > 0
+      ) {
+        const exp = item.expiresAt === null ? null : Number(item.expiresAt);
+        if (exp !== null && (!Number.isFinite(exp) || exp <= now)) continue;
+        remoteAgentTokens.set(item.hash, {
+          hostId: Number(item.hostId),
+          expiresAt: exp,
+          lastSeenAt: 0,
+          persistent: Boolean(item.persistent),
+        });
+      }
+    }
+  } catch {
+    // Ignore unreadable token cache on startup
+  }
+}
+
+function saveRemoteAgentTokens() {
+  try {
+    const dir = path.dirname(REMOTE_TOKENS_FILE);
+    if (!fs.existsSync(dir)) {
+      fs.mkdirSync(dir, {recursive: true, mode: 0o700});
+    }
+    const items = Array.from(remoteAgentTokens.entries())
+      .filter(([, entry]) => entry.persistent || entry.expiresAt === null)
+      .map(([hash, entry]) => ({
+        hash,
+        hostId: entry.hostId,
+        expiresAt: entry.expiresAt,
+        persistent: true,
+      }));
+    const tmp = `${REMOTE_TOKENS_FILE}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(items, null, 2), {encoding: 'utf8', mode: 0o600});
+    fs.renameSync(tmp, REMOTE_TOKENS_FILE);
+  } catch {
+    // Keep serving in-memory tokens even if filesystem is read-only
+  }
+}
+
+loadRemoteAgentTokens();
+
+const REMOTE_HOTKEYS = new Set<RemoteHotkey>([
+  'ctrl_alt_del',
+  'task_mgr',
+  'alt_tab',
+  'esc',
+  'enter',
+  'win',
+  'backspace',
+  'tab',
+  'space',
+  'up',
+  'down',
+  'left',
+  'right',
+]);
+
+const REMOTE_BUTTONS = new Set(['left', 'right', 'middle']);
+const JPEG_DATA_URL_RE = /^data:image\/jpeg;base64,[A-Za-z0-9+/=]+$/;
+const RAW_BASE64_RE = /^[A-Za-z0-9+/=]+$/;
+const SBER_ORDER_ID_RE = /^[A-Za-z0-9_-]{4,80}$/;
+
+function pruneRemoteData(now = Date.now()) {
+  for (const [hash, agent] of remoteAgentTokens.entries()) {
+    if (agent.expiresAt !== null && agent.expiresAt <= now) {
+      remoteAgentTokens.delete(hash);
+    }
+  }
+  const frameCutoff = now - 60_000;
+  for (const [hostId, session] of remoteSessions.entries()) {
+    if (session.updatedAt < frameCutoff) {
+      session.commandQueue = [];
+      remoteSessions.delete(hostId);
+    }
+  }
+}
+
+function getValidatedRemoteAgent(req: express.Request): {hash: string; agent: RemoteAgentToken} | null {
+  const token = bearerTokenFromHeader(req.headers.authorization);
+  if (!token || token.length < 32) return null;
+  pruneRemoteData();
+  const hash = crypto.createHash('sha256').update(token).digest('hex');
+  const agent = remoteAgentTokens.get(hash);
+  if (!agent) return null;
+  return {hash, agent};
+}
+
+function isSafeHttpsExternalUrl(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 1024) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'https:') return null;
+    if (parsed.username || parsed.password) return null;
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
+
+function isBlockedInternalHost(hostname: string): boolean {
+  const host = hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (!host || host === 'localhost' || host.endsWith('.local') || host.endsWith('.internal')) {
+    return true;
+  }
+  if (host === '::1' || host.startsWith('fe80:') || host.startsWith('fc') || host.startsWith('fd')) {
+    return true;
+  }
+  const ipv4 = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (ipv4) {
+    const a = Number(ipv4[1]);
+    const b = Number(ipv4[2]);
+    if (
+      a === 0 ||
+      a === 10 ||
+      a === 127 ||
+      (a === 169 && b === 254) ||
+      (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && b === 168) ||
+      (a === 100 && b >= 64 && b <= 127)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+const ALLOWED_SBER_HOSTS = new Set([
+  'securepayments.sberbank.ru',
+  '3dsec.sberbank.ru',
+  'ecom.sberbank.ru',
+  'securecardpayment.ru',
+  'api.sberbank.ru',
+]);
+
+function getSberConfig() {
+  const rawBase = (process.env.SBER_ACQUIRING_URL || 'https://securepayments.sberbank.ru').trim();
+  const safeBase = isSafeHttpsExternalUrl(rawBase);
+  let validBase: string | null = null;
+  if (safeBase) {
+    try {
+      const u = new URL(safeBase);
+      if (ALLOWED_SBER_HOSTS.has(u.hostname.toLowerCase()) || (!isBlockedInternalHost(u.hostname) && u.hostname.toLowerCase().endsWith('.sberbank.ru'))) {
+        validBase = u.origin;
+      }
+    } catch {
+      validBase = null;
+    }
+  }
+  const sberToken = (process.env.SBER_TOKEN || '').trim();
+  const sberUser = (process.env.SBER_USERNAME || '').trim();
+  const sberPass = (process.env.SBER_PASSWORD || '').trim();
+  const acquiringConfigured = Boolean(validBase && (sberToken || (sberUser && sberPass)));
+
+  const rawMerchantUrl = (process.env.SBER_QR_MERCHANT_URL || '').trim();
+  const merchantUrl = rawMerchantUrl ? isSafeHttpsExternalUrl(rawMerchantUrl) : null;
+
+  return {
+    baseUrl: validBase,
+    sberToken,
+    sberUser,
+    sberPass,
+    acquiringConfigured,
+    merchantUrlConfigured: Boolean(merchantUrl),
+    merchantUrl,
+  };
+}
+
+async function callSberRest(
+  endpointPath: string,
+  params: URLSearchParams
+): Promise<{ok: boolean; status: number; data: Record<string, unknown>}> {
+  const cfg = getSberConfig();
+  if (!cfg.acquiringConfigured || !cfg.baseUrl) {
+    throw new Error('Sber acquiring not configured');
+  }
+  if (cfg.sberToken) {
+    params.set('token', cfg.sberToken);
+  } else {
+    params.set('userName', cfg.sberUser);
+    params.set('password', cfg.sberPass);
+  }
+
+  const targetUrl = `${cfg.baseUrl}${endpointPath}`;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 10_000);
+  try {
+    const response = await fetch(targetUrl, {
+      method: 'POST',
+      headers: {'Content-Type': 'application/x-www-form-urlencoded'},
+      body: params.toString(),
+      signal: controller.signal,
+    });
+    const text = await response.text();
+    let parsed: Record<string, unknown> = {};
+    try {
+      parsed = JSON.parse(text) as Record<string, unknown>;
+    } catch {
+      parsed = {raw: text.slice(0, 300)};
+    }
+    return {ok: response.ok, status: response.status, data: parsed};
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 function pruneVoiceModerationData(now = Date.now()) {
   for (const [hash, agent] of voiceAgentTokens.entries()) {
     if (agent.expiresAt <= now) voiceAgentTokens.delete(hash);
@@ -599,29 +865,38 @@ async function createServer() {
   });
 
   app.post('/api/telemetry/report', async (req, res) => {
-    const authHeader = req.headers.authorization;
-    if (!authHeader || !authHeader.startsWith('Bearer ')) {
-      res.status(401).json({error: 'Требуется авторизация (Bearer token).'});
-      return;
-    }
-    const token = authHeader.slice(7).trim();
-    if (!token || token.length < 10 || token.length > 8192) {
-      res.status(401).json({error: 'Некорректный токен авторизации.'});
-      return;
-    }
-    const verification = await verifySmartShellBearer(token);
-    if (verification.status === 'unavailable') {
-      res.status(502).json({error: verification.message});
-      return;
-    }
-    if (verification.status === 'invalid') {
-      res.status(401).json({error: 'Токен SmartShell не прошёл проверку.'});
-      return;
+    res.set('Cache-Control', 'no-store');
+    const agentAuth = getValidatedRemoteAgent(req);
+    let forcedHostId: number | undefined;
+
+    if (agentAuth) {
+      agentAuth.agent.lastSeenAt = Date.now();
+      forcedHostId = agentAuth.agent.hostId;
+    } else {
+      const authHeader = req.headers.authorization;
+      if (!authHeader || !authHeader.startsWith('Bearer ')) {
+        res.status(401).json({error: 'Требуется авторизация (Bearer token).'});
+        return;
+      }
+      const token = authHeader.slice(7).trim();
+      if (!token || token.length < 10 || token.length > 8192) {
+        res.status(401).json({error: 'Некорректный токен авторизации.'});
+        return;
+      }
+      const verification = await verifySmartShellBearer(token);
+      if (verification.status === 'unavailable') {
+        res.status(502).json({error: verification.message});
+        return;
+      }
+      if (verification.status === 'invalid') {
+        res.status(401).json({error: 'Токен SmartShell не прошёл проверку.'});
+        return;
+      }
     }
 
     const body = (req.body ?? {}) as Record<string, unknown>;
     const rawHostId = Number(body.hostId);
-    const hostId = Number.isInteger(rawHostId) && rawHostId > 0 ? rawHostId : undefined;
+    const hostId = forcedHostId ?? (Number.isInteger(rawHostId) && rawHostId > 0 ? rawHostId : undefined);
     const rawAlias = typeof body.hostAlias === 'string' ? body.hostAlias.trim().slice(0, 64) : '';
     const hostAlias = /^[a-zA-Z0-9._ -]+$/.test(rawAlias) ? rawAlias : undefined;
 
@@ -814,12 +1089,489 @@ async function createServer() {
     });
   });
 
+  // ---------------------------------------------------------------------------
+  // Remote Client PC Screen Viewer & Input Control Relay (Single-Station Agent)
+  // ---------------------------------------------------------------------------
+  app.post('/api/remote/agent-token', async (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    if (!(await authorizeSmartShellRequest(req, res))) return;
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const hostId = Number(body.hostId);
+    if (!Number.isInteger(hostId) || hostId <= 0) {
+      res.status(400).json({error: 'Укажите корректный ID станции.'});
+      return;
+    }
+
+    pruneRemoteData();
+    // Revoke previous active agent tokens bound to the same hostId
+    for (const [existingHash, entry] of remoteAgentTokens.entries()) {
+      if (entry.hostId === hostId) remoteAgentTokens.delete(existingHash);
+    }
+    while (remoteAgentTokens.size >= 200) {
+      const oldest = remoteAgentTokens.keys().next().value;
+      if (!oldest) break;
+      remoteAgentTokens.delete(oldest);
+    }
+
+    const persistent = body.persistent !== false;
+    const token = crypto.randomBytes(32).toString('base64url');
+    const expiresAt = persistent ? null : Date.now() + 4 * 60 * 60_000;
+    const tokenHash = crypto.createHash('sha256').update(token).digest('hex');
+    remoteAgentTokens.set(tokenHash, {hostId, expiresAt, lastSeenAt: 0, persistent});
+    saveRemoteAgentTokens();
+    res.status(201).json({token, hostId, expiresAt, persistent});
+  });
+
+  app.post('/api/remote/agent-token/revoke', async (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    const agentAuth = getValidatedRemoteAgent(req);
+    if (agentAuth) {
+      remoteAgentTokens.delete(agentAuth.hash);
+      remoteSessions.delete(agentAuth.agent.hostId);
+      saveRemoteAgentTokens();
+      res.json({ok: true});
+      return;
+    }
+    if (!(await authorizeSmartShellRequest(req, res))) return;
+    const hostId = Number((req.body as Record<string, unknown> | undefined)?.hostId);
+    if (!Number.isInteger(hostId) || hostId <= 0) {
+      res.status(400).json({error: 'Укажите корректный ID станции.'});
+      return;
+    }
+    for (const [existingHash, entry] of remoteAgentTokens.entries()) {
+      if (entry.hostId === hostId) remoteAgentTokens.delete(existingHash);
+    }
+    remoteSessions.delete(hostId);
+    saveRemoteAgentTokens();
+    res.json({ok: true});
+  });
+
+  app.get('/api/remote/hosts', async (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    if (!(await authorizeSmartShellRequest(req, res))) return;
+    pruneRemoteData();
+    const items = Array.from(remoteSessions.values()).map((s) => ({
+      hostId: s.hostId,
+      width: s.width,
+      height: s.height,
+      updatedAt: s.updatedAt,
+      pendingCommands: s.commandQueue.length,
+    }));
+    res.json({items});
+  });
+
+  app.post('/api/remote/frame', express.json({limit: '2mb'}), (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    const agentAuth = getValidatedRemoteAgent(req);
+    if (!agentAuth) {
+      res.status(401).json({error: 'Требуется действующий код агента экрана.'});
+      return;
+    }
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const rawFrame = typeof body.frame === 'string' ? body.frame.trim() : '';
+    let frameDataUrl = '';
+    if (JPEG_DATA_URL_RE.test(rawFrame)) {
+      frameDataUrl = rawFrame;
+    } else if (RAW_BASE64_RE.test(rawFrame) && rawFrame.length >= 64) {
+      frameDataUrl = `data:image/jpeg;base64,${rawFrame}`;
+    } else {
+      res.status(400).json({error: 'Некорректный формат кадра JPEG.'});
+      return;
+    }
+    if (frameDataUrl.length > 1_900_000) {
+      res.status(413).json({error: 'Кадр превышает допустимый размер.'});
+      return;
+    }
+
+    const width = Number(body.width);
+    const height = Number(body.height);
+    const safeWidth = Number.isInteger(width) && width >= 1 && width <= 7680 ? width : 1280;
+    const safeHeight = Number.isInteger(height) && height >= 1 && height <= 4320 ? height : 720;
+
+    pruneRemoteData();
+    const now = Date.now();
+    agentAuth.agent.lastSeenAt = now;
+
+    let entry = remoteSessions.get(agentAuth.agent.hostId);
+    if (!entry) {
+      while (remoteSessions.size >= 100) {
+        const oldest = remoteSessions.keys().next().value;
+        if (oldest === undefined) break;
+        remoteSessions.delete(oldest);
+      }
+      entry = {
+        hostId: agentAuth.agent.hostId,
+        frameDataUrl,
+        width: safeWidth,
+        height: safeHeight,
+        updatedAt: now,
+        commandQueue: [],
+      };
+      remoteSessions.set(agentAuth.agent.hostId, entry);
+    } else {
+      entry.frameDataUrl = frameDataUrl;
+      entry.width = safeWidth;
+      entry.height = safeHeight;
+      entry.updatedAt = now;
+    }
+
+    res.json({ok: true, pendingCommands: entry.commandQueue.length});
+  });
+
+  app.get('/api/remote/frame/:hostId', async (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    if (!(await authorizeSmartShellRequest(req, res))) return;
+    const hostId = Number(req.params.hostId);
+    if (!Number.isInteger(hostId) || hostId <= 0) {
+      res.status(400).json({error: 'Некорректный ID станции.'});
+      return;
+    }
+    pruneRemoteData();
+    const entry = remoteSessions.get(hostId);
+    if (!entry) {
+      res.json({active: false, hostId});
+      return;
+    }
+    res.json({
+      active: true,
+      hostId: entry.hostId,
+      frameDataUrl: entry.frameDataUrl,
+      width: entry.width,
+      height: entry.height,
+      updatedAt: entry.updatedAt,
+      pendingCommands: entry.commandQueue.length,
+    });
+  });
+
+  app.post('/api/remote/control', async (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    if (!(await authorizeSmartShellRequest(req, res))) return;
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const hostId = Number(body.hostId);
+    if (!Number.isInteger(hostId) || hostId <= 0) {
+      res.status(400).json({error: 'Некорректный ID станции.'});
+      return;
+    }
+    pruneRemoteData();
+    const entry = remoteSessions.get(hostId);
+    if (!entry) {
+      res.status(404).json({error: 'Агент экрана на этой станции сейчас не в сети.'});
+      return;
+    }
+
+    const type = typeof body.type === 'string' ? body.type : '';
+    const clampNorm = (v: unknown): number | null => {
+      const n = Number(v);
+      if (!Number.isFinite(n)) return null;
+      return Math.min(1, Math.max(0, Math.round(n * 10000) / 10000));
+    };
+
+    const ts = Date.now();
+    const id = crypto.randomUUID();
+    let cmd: RemoteControlCommand | null = null;
+
+    if (type === 'mouse_move') {
+      const x = clampNorm(body.x);
+      const y = clampNorm(body.y);
+      if (x === null || y === null) {
+        res.status(400).json({error: 'Некорректные координаты указателя.'});
+        return;
+      }
+      cmd = {id, type, x, y, ts};
+    } else if (type === 'mouse_click') {
+      const x = clampNorm(body.x);
+      const y = clampNorm(body.y);
+      const button = typeof body.button === 'string' ? body.button : 'left';
+      if (x === null || y === null || !REMOTE_BUTTONS.has(button)) {
+        res.status(400).json({error: 'Некорректные параметры клика.'});
+        return;
+      }
+      cmd = {id, type, x, y, button: button as 'left' | 'right' | 'middle', ts};
+    } else if (type === 'mouse_dblclick') {
+      const x = clampNorm(body.x);
+      const y = clampNorm(body.y);
+      if (x === null || y === null) {
+        res.status(400).json({error: 'Некорректные координаты двойного клика.'});
+        return;
+      }
+      cmd = {id, type, x, y, ts};
+    } else if (type === 'mouse_wheel') {
+      const rawDelta = Number(body.delta);
+      if (!Number.isFinite(rawDelta)) {
+        res.status(400).json({error: 'Некорректное значение прокрутки.'});
+        return;
+      }
+      const delta = Math.max(-1200, Math.min(1200, Math.round(rawDelta)));
+      cmd = {id, type, delta, ts};
+    } else if (type === 'hotkey') {
+      const key = typeof body.key === 'string' ? body.key : '';
+      if (!REMOTE_HOTKEYS.has(key as RemoteHotkey)) {
+        res.status(400).json({error: 'Недопустимая клавиша или комбинация.'});
+        return;
+      }
+      cmd = {id, type, key: key as RemoteHotkey, ts};
+    } else if (type === 'text') {
+      const rawText = typeof body.text === 'string' ? body.text : '';
+      const cleaned = rawText.replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, '').slice(0, 200);
+      if (!cleaned) {
+        res.status(400).json({error: 'Текст для ввода пуст.'});
+        return;
+      }
+      cmd = {id, type, text: cleaned, ts};
+    } else {
+      res.status(400).json({error: 'Неизвестная команда управления.'});
+      return;
+    }
+
+    // Deduplicate trailing mouse_move to keep queue crisp
+    if (cmd.type === 'mouse_move' && entry.commandQueue.length > 0) {
+      const last = entry.commandQueue[entry.commandQueue.length - 1];
+      if (last && last.type === 'mouse_move') {
+        entry.commandQueue[entry.commandQueue.length - 1] = cmd;
+        res.json({ok: true, queued: entry.commandQueue.length});
+        return;
+      }
+    }
+
+    if (entry.commandQueue.length >= 40) {
+      entry.commandQueue.shift();
+    }
+    entry.commandQueue.push(cmd);
+    res.json({ok: true, queued: entry.commandQueue.length});
+  });
+
+  app.get('/api/remote/commands', (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    const agentAuth = getValidatedRemoteAgent(req);
+    if (!agentAuth) {
+      res.status(401).json({error: 'Требуется действующий код агента экрана.'});
+      return;
+    }
+    agentAuth.agent.lastSeenAt = Date.now();
+    const entry = remoteSessions.get(agentAuth.agent.hostId);
+    if (!entry || entry.commandQueue.length === 0) {
+      res.json({commands: []});
+      return;
+    }
+    const commands = entry.commandQueue.splice(0, entry.commandQueue.length);
+    res.json({commands});
+  });
+
+  // ---------------------------------------------------------------------------
+  // Sber QR / Acquiring Proxy Routes (Secrets stay strictly in process.env)
+  // ---------------------------------------------------------------------------
+  app.get('/api/payments/sber/config', async (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    if (!(await authorizeSmartShellRequest(req, res))) return;
+    const cfg = getSberConfig();
+    res.json({
+      acquiringConfigured: cfg.acquiringConfigured,
+      merchantUrlConfigured: cfg.merchantUrlConfigured,
+      merchantUrl: cfg.merchantUrl ?? undefined,
+    });
+  });
+
+  app.post('/api/payments/sber/create', async (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    if (!(await authorizeSmartShellRequest(req, res))) return;
+
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const amount = Number(body.amount);
+    if (!Number.isFinite(amount) || amount <= 0 || amount > 1_000_000) {
+      res.status(400).json({error: 'Укажите сумму оплаты от 1 до 1 000 000 ₽.'});
+      return;
+    }
+    const description = typeof body.description === 'string'
+      ? body.description.replace(/[\u0000-\u001f]/g, '').trim().slice(0, 200)
+      : 'Оплата услуг компьютерного клуба';
+    const orderNumber = `SD-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
+
+    const cfg = getSberConfig();
+    if (cfg.acquiringConfigured) {
+      const amountKopeks = Math.round(amount * 100);
+      const returnUrlBase = isSafeHttpsExternalUrl(process.env.APP_URL || '');
+      const params = new URLSearchParams({
+        orderNumber,
+        amount: String(amountKopeks),
+        currency: '643',
+        description: description || 'Оплата услуг клуба',
+      });
+      if (returnUrlBase) {
+        params.set('returnUrl', `${returnUrlBase}?tab=payments&sberOrder=${encodeURIComponent(orderNumber)}`);
+        params.set('failUrl', `${returnUrlBase}?tab=payments&sberFail=1`);
+      }
+
+      try {
+        const reg = await callSberRest('/payment/rest/register.do', params);
+        const errorCode = Number(reg.data.errorCode ?? 0);
+        const orderId = typeof reg.data.orderId === 'string' ? reg.data.orderId : '';
+        const formUrlRaw = typeof reg.data.formUrl === 'string' ? reg.data.formUrl : '';
+        const formUrl = formUrlRaw ? isSafeHttpsExternalUrl(formUrlRaw) : null;
+
+        if (!reg.ok || errorCode !== 0 || !orderId || !formUrl) {
+          const msg =
+            typeof reg.data.errorMessage === 'string'
+              ? reg.data.errorMessage
+              : 'Шлюз Сбер вернул ошибку при создании заказа.';
+          res.status(502).json({error: msg});
+          return;
+        }
+
+        // Try fetching dynamic SBP/Sber QR payload if enabled on merchant terminal
+        let qrPayload: string | null = null;
+        try {
+          const qrParams = new URLSearchParams({
+            mdOrder: orderId,
+            qrHeight: '320',
+            qrWidth: '320',
+          });
+          const qrResp = await callSberRest('/payment/sbp/c2b/qr/dynamic/get.do', qrParams);
+          if (qrResp.ok && typeof qrResp.data.payload === 'string' && qrResp.data.payload.trim()) {
+            const safePayload = qrResp.data.payload.trim();
+            if (isSafeHttpsExternalUrl(safePayload)) {
+              qrPayload = safePayload;
+            }
+          }
+        } catch {
+          // Fallback to formUrl for QR rendering if dynamic SBP QR endpoint is not enabled
+        }
+
+        res.json({
+          mode: 'sber_api',
+          orderId,
+          orderNumber,
+          amount,
+          formUrl,
+          qrPayload: qrPayload ?? formUrl,
+        });
+        return;
+      } catch (err) {
+        res.status(502).json({
+          error:
+            err instanceof Error && err.name === 'AbortError'
+              ? 'Превышено время ожидания ответа от шлюза Сбер.'
+              : 'Не удалось связаться со шлюзом Сбер эквайринга.',
+        });
+        return;
+      }
+    }
+
+    if (cfg.merchantUrl) {
+      res.json({
+        mode: 'merchant_link',
+        orderId: orderNumber,
+        orderNumber,
+        amount,
+        qrPayload: cfg.merchantUrl,
+        formUrl: cfg.merchantUrl,
+      });
+      return;
+    }
+
+    res.status(503).json({
+      configured: false,
+      error:
+        'Ключи Сбер API не настроены — задайте SBER_USERNAME и SBER_PASSWORD (или SBER_QR_MERCHANT_URL) в окружении сервера.',
+    });
+  });
+
+  app.get('/api/payments/sber/status/:orderId', async (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    if (!(await authorizeSmartShellRequest(req, res))) return;
+
+    const orderId = String(req.params.orderId ?? '').trim();
+    if (!SBER_ORDER_ID_RE.test(orderId)) {
+      res.status(400).json({error: 'Некорректный идентификатор заказа.'});
+      return;
+    }
+
+    const cfg = getSberConfig();
+    if (!cfg.acquiringConfigured) {
+      res.status(503).json({
+        configured: false,
+        error: 'Автопроверка статуса недоступна: ключи Сбер API не настроены на сервере.',
+      });
+      return;
+    }
+
+    try {
+      const params = new URLSearchParams({orderId});
+      const resp = await callSberRest('/payment/rest/getOrderStatusExtended.do', params);
+      const errorCode = Number(resp.data.errorCode ?? 0);
+      if (!resp.ok || errorCode !== 0) {
+        const msg =
+          typeof resp.data.errorMessage === 'string'
+            ? resp.data.errorMessage
+            : 'Не удалось получить статус заказа в Сбер.';
+        res.status(502).json({error: msg});
+        return;
+      }
+      const orderStatus = Number(resp.data.orderStatus ?? -1);
+      let status: 'paid' | 'pending' | 'failed' = 'pending';
+      if (orderStatus === 2 || orderStatus === 1) {
+        status = orderStatus === 2 ? 'paid' : 'pending';
+      } else if (orderStatus === 3 || orderStatus === 4 || orderStatus === 6) {
+        status = 'failed';
+      }
+      const paidAmountKopeks = Number(resp.data.amount ?? 0);
+      res.json({
+        orderId,
+        orderStatus,
+        status,
+        amountRub: Number.isFinite(paidAmountKopeks) ? paidAmountKopeks / 100 : undefined,
+        description:
+          typeof resp.data.actionCodeDescription === 'string'
+            ? resp.data.actionCodeDescription
+            : undefined,
+      });
+    } catch (err) {
+      res.status(502).json({
+        error:
+          err instanceof Error && err.name === 'AbortError'
+            ? 'Превышено время ожидания ответа от Сбер.'
+            : 'Ошибка соединения со шлюзом Сбер.',
+      });
+    }
+  });
+
   if (!IS_PRODUCTION) {
     const {createServer: createViteServer} = await import('vite');
+    const enableHmr = process.env.ENABLE_HMR === 'true';
     const vite = await createViteServer({
-      server: {middlewareMode: true},
+      server: {
+        middlewareMode: true,
+        hmr: enableHmr ? undefined : false,
+        ws: enableHmr ? undefined : false,
+      },
       appType: 'spa',
     });
+    if (!enableHmr) {
+      app.get('/@vite/client', async (_req, res, next) => {
+        try {
+          const transformed = await vite.transformRequest('/@vite/client');
+          if (!transformed) {
+            next();
+            return;
+          }
+          let patched = transformed.code;
+          const tStart = patched.indexOf('const transport = normalizeModuleRunnerTransport(');
+          const tEnd = patched.indexOf('let willUnload = false;', tStart);
+          if (tStart !== -1 && tEnd !== -1) {
+            patched =
+              patched.slice(0, tStart) +
+              'const transport = normalizeModuleRunnerTransport({ async send() {}, async invoke() { return { result: undefined }; }, async disconnect() {} });\n' +
+              patched.slice(tEnd);
+          }
+          patched = patched.replace(
+            'transport.connect(createHMRHandler(handleMessage));',
+            '/* HMR WebSocket disabled in proxy preview mode */'
+          );
+          res.type('application/javascript').send(patched);
+        } catch (err) {
+          next(err);
+        }
+      });
+    }
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(__dirname, 'dist');

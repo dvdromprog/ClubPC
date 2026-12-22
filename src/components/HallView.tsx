@@ -41,6 +41,8 @@ import {
   startHostSession,
   stopHostClientSession,
 } from '../lib/smartshellApi';
+import {RemoteScreenPanel} from './RemoteScreenPanel';
+import {downloadRemoteScreenAgentPs1, issueRemoteAgentToken} from '../lib/remoteApi';
 import type {
   AuthSession,
   HostCommandTemplate,
@@ -111,104 +113,6 @@ function getDiskUsageTone(pct: number | null): string {
   return 'bg-blue-600 dark:bg-blue-500';
 }
 
-function downloadHwTelemetryAgentPs1(serverOrigin: string) {
-  const safeOrigin = /^https?:\/\/[a-zA-Z0-9.:_-]+$/.test(serverOrigin) ? serverOrigin : 'http://localhost:3000';
-  const psLines = [
-    '# Hardware Telemetry Agent for SmartShell Panel (CPU, GPU & All Disks)',
-    '# Запустите на игровом ПК с заданной переменной окружения $env:SMARTSHELL_TOKEN',
-    'param(',
-    `  [string]$ServerUrl = "${safeOrigin}/api/telemetry/report",`,
-    '  [int]$HostId = 0,',
-    '  [int]$IntervalSec = 10',
-    ')',
-    '',
-    '$token = $env:SMARTSHELL_TOKEN',
-    'if ([string]::IsNullOrWhiteSpace($token)) {',
-    '  Write-Host "Задайте токен перед запуском: `$env:SMARTSHELL_TOKEN = \'ваш_bearer_токен\'" -ForegroundColor Yellow',
-    '  exit 1',
-    '}',
-    '',
-    'Write-Host "Агент телеметрии запущен для ПК $env:COMPUTERNAME -> $ServerUrl" -ForegroundColor Green',
-    '',
-    'while ($true) {',
-    '  try {',
-    '    $gpuTemp = $null',
-    '    $gpuName = $null',
-    '    if (Get-Command "nvidia-smi" -ErrorAction SilentlyContinue) {',
-    '      $nv = & nvidia-smi --query-gpu=temperature.gpu,name --format=csv,noheader,nounits 2>$null | Select-Object -First 1',
-    '      if ($nv -and $nv.Contains(",")) {',
-    '        $parts = $nv.Split(",", 2)',
-    '        $tVal = 0',
-    '        if ([double]::TryParse($parts[0].Trim(), [ref]$tVal)) { $gpuTemp = $tVal }',
-    '        $gpuName = $parts[1].Trim()',
-    '      }',
-    '    }',
-    '',
-    '    $cpuTemp = $null',
-    '    try {',
-    '      $tz = Get-CimInstance -Namespace root/WMI -ClassName MSAcpi_ThermalZoneTemperature -ErrorAction SilentlyContinue | Select-Object -First 1',
-    '      if ($tz -and $tz.CurrentTemperature) {',
-    '        $cpuTemp = [math]::Round(($tz.CurrentTemperature - 2732) / 10.0, 1)',
-    '      }',
-    '    } catch {}',
-    '',
-    '    $perfMap = @{}',
-    '    try {',
-    '      Get-CimInstance Win32_PerfFormattedData_PerfDisk_LogicalDisk -ErrorAction SilentlyContinue | ForEach-Object {',
-    '        if ($_.Name -match "^[A-Za-z]:$") {',
-    '          $perfMap[$_.Name.ToUpper()] = [math]::Min(100, [math]::Max(0, [int]$_.PercentDiskTime))',
-    '        }',
-    '      }',
-    '    } catch {}',
-    '',
-    '    $disks = @()',
-    '    Get-CimInstance Win32_LogicalDisk -Filter "DriveType=3" | ForEach-Object {',
-    '      $sizeBytes = [double]$_.Size',
-    '      $freeBytes = [double]$_.FreeSpace',
-    '      if ($sizeBytes -gt 0) {',
-    '        $usedBytes = $sizeBytes - $freeBytes',
-    '        $usedPct = [math]::Round(($usedBytes / $sizeBytes) * 100)',
-    '        $drv = $_.DeviceID.ToUpper()',
-    '        $ioPct = if ($perfMap.ContainsKey($drv)) { $perfMap[$drv] } else { $null }',
-    '        $disks += @{',
-    '          letter = $drv.TrimEnd(":")',
-    '          usedPct = $usedPct',
-    '          ioPct = $ioPct',
-    '          usedGb = [math]::Round($usedBytes / 1GB, 1)',
-    '          totalGb = [math]::Round($sizeBytes / 1GB, 1)',
-    '        }',
-    '      }',
-    '    }',
-    '',
-    '    $payload = @{',
-    '      hostAlias = $env:COMPUTERNAME',
-    '      cpuTemp = $cpuTemp',
-    '      gpuTemp = $gpuTemp',
-    '      gpuName = $gpuName',
-    '      disks = $disks',
-    '    }',
-    '    if ($HostId -gt 0) { $payload.hostId = $HostId }',
-    '',
-    '    $json = $payload | ConvertTo-Json -Depth 4 -Compress',
-    '    Invoke-RestMethod -Uri $ServerUrl -Method Post -Headers @{ Authorization = "Bearer $token" } -ContentType "application/json" -Body $json | Out-Null',
-    '  } catch {',
-    '    Write-Host "Ошибка отправки: $($_.Exception.Message)" -ForegroundColor Red',
-    '  }',
-    '  Start-Sleep -Seconds $IntervalSec',
-    '}',
-  ].join('\r\n');
-
-  const blob = new Blob(['\uFEFF' + psLines], {type: 'text/plain;charset=utf-8'});
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = 'hw_telemetry_agent.ps1';
-  document.body.appendChild(a);
-  a.click();
-  document.body.removeChild(a);
-  URL.revokeObjectURL(url);
-}
-
 export const HallView: React.FC<HallViewProps> = ({
   session,
   hosts,
@@ -234,9 +138,35 @@ export const HallView: React.FC<HallViewProps> = ({
   const [telemetryAutoRefresh, setTelemetryAutoRefresh] = useState(true);
   const [lastTelemetrySync, setLastTelemetrySync] = useState('');
   const [telemetryError, setTelemetryError] = useState<string | null>(null);
+  const [agentHostIdToDownload, setAgentHostIdToDownload] = useState<string>('');
+  const [agentDownloadBusy, setAgentDownloadBusy] = useState(false);
+
+  const handleDownloadUnifiedAgent = useCallback(
+    async (host: HostOverview) => {
+      setAgentDownloadBusy(true);
+      setTelemetryError(null);
+      try {
+        const label = host.alias || `ПК #${host.position ?? host.id}`;
+        const issued = await issueRemoteAgentToken(session, host.id);
+        downloadRemoteScreenAgentPs1({
+          serverOrigin: window.location.origin,
+          hostId: host.id,
+          hostLabel: label,
+          agentToken: issued.token,
+        });
+      } catch (err) {
+        setTelemetryError(
+          err instanceof Error ? err.message : 'Не удалось сформировать единый агент ПК.'
+        );
+      } finally {
+        setAgentDownloadBusy(false);
+      }
+    },
+    [session]
+  );
 
   // Action drawer states
-  const [drawerTab, setDrawerTab] = useState<'remote' | 'rules' | 'session' | 'access' | 'booking' | 'note'>('remote');
+  const [drawerTab, setDrawerTab] = useState<'screen' | 'control' | 'session' | 'rules'>('screen');
   const [userIdInput, setUserIdInput] = useState('');
   const [postPaid, setPostPaid] = useState(true);
   const [bookingClientId, setBookingClientId] = useState('');
@@ -506,7 +436,7 @@ export const HallView: React.FC<HallViewProps> = ({
     setSelectedHost(host);
     setHostDetail(null);
     setHostEvents([]);
-    setDrawerTab('remote');
+    setDrawerTab('screen');
     setActionMessage(null);
     setMoveTargetHostId('');
     const now = new Date();
@@ -1287,14 +1217,35 @@ Write-Host "Правила для ${alias} обновлены."
                 <RefreshCw className="w-3.5 h-3.5" />
                 <span>Обновить</span>
               </button>
-              <button
-                type="button"
-                onClick={() => downloadHwTelemetryAgentPs1(window.location.origin)}
-                className="h-8 px-3 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap"
-              >
-                <Download className="w-3.5 h-3.5" />
-                <span>Агент GPU / дисков (.ps1)</span>
-              </button>
+              {hosts.length > 0 && (
+                <div className="flex items-center gap-1.5">
+                  <select
+                    value={agentHostIdToDownload || String(hosts[0]?.id ?? '')}
+                    onChange={(e) => setAgentHostIdToDownload(e.target.value)}
+                    aria-label="Выберите ПК для скачивания агента"
+                    className="h-8 px-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0B0F17] text-xs"
+                  >
+                    {hosts.map((h) => (
+                      <option key={h.id} value={String(h.id)}>
+                        {h.alias || `ПК #${h.position ?? h.id}`}
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    type="button"
+                    disabled={agentDownloadBusy}
+                    onClick={() => {
+                      const targetId = Number(agentHostIdToDownload || hosts[0]?.id);
+                      const targetHost = hosts.find((h) => h.id === targetId);
+                      if (targetHost) void handleDownloadUnifiedAgent(targetHost);
+                    }}
+                    className="h-8 px-3 rounded-lg bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>{agentDownloadBusy ? 'Генерация...' : 'Единый агент (.ps1)'}</span>
+                  </button>
+                </div>
+              )}
             </div>
           </div>
 
@@ -1730,11 +1681,12 @@ Write-Host "Правила для ${alias} обновлены."
                           {!drawerHw.hasAgent && (
                             <button
                               type="button"
-                              onClick={() => downloadHwTelemetryAgentPs1(window.location.origin)}
-                              className="text-[11px] text-blue-600 dark:text-blue-400 hover:underline inline-flex items-center gap-1 whitespace-nowrap"
+                              disabled={agentDownloadBusy}
+                              onClick={() => void handleDownloadUnifiedAgent(liveHost)}
+                              className="text-[11px] text-blue-600 dark:text-blue-400 hover:underline inline-flex items-center gap-1 whitespace-nowrap disabled:opacity-50"
                             >
                               <Download className="w-3 h-3" />
-                              <span>Агент GPU / I/O (.ps1)</span>
+                              <span>{agentDownloadBusy ? 'Генерация...' : 'Единый агент (.ps1)'}</span>
                             </button>
                           )}
                         </div>
@@ -1768,14 +1720,12 @@ Write-Host "Правила для ${alias} обновлены."
                   );
                 })()}
 
-                <div className="grid grid-cols-3 sm:grid-cols-6 gap-1 p-1 rounded-lg bg-slate-100 dark:bg-[#0B0F17] border border-slate-200 dark:border-slate-800">
+                <div className="grid grid-cols-4 gap-1 p-1 rounded-lg bg-slate-100 dark:bg-[#0B0F17] border border-slate-200 dark:border-slate-800">
                   {[
-                    {id: 'remote', label: 'Remote'},
-                    {id: 'rules', label: 'Правила'},
-                    {id: 'access', label: 'Доступ'},
+                    {id: 'screen', label: 'Экран'},
+                    {id: 'control', label: 'Управление'},
                     {id: 'session', label: 'Сессия'},
-                    {id: 'booking', label: 'Бронь'},
-                    {id: 'note', label: 'Заметка'},
+                    {id: 'rules', label: 'Правила'},
                   ].map((t) => (
                     <button
                       key={t.id}
@@ -1807,95 +1757,20 @@ Write-Host "Правила для ${alias} обновлены."
                   </div>
                 )}
 
-                {drawerTab === 'remote' && (
+                {drawerTab === 'screen' && (
                   <div className="space-y-4">
-                    {/* Active Player Session & Controls */}
-                    <div className="p-4 rounded-xl border border-slate-200 dark:border-slate-800 space-y-3">
-                      <div className="flex items-center justify-between gap-2 text-xs">
-                        <span className="font-semibold text-slate-900 dark:text-white">
-                          Текущая сессия и игрок
-                        </span>
-                        <span className="font-mono text-slate-500 dark:text-slate-400">
-                          {liveHost.locked ? 'Экран заблокирован' : 'Экран открыт'}
-                        </span>
-                      </div>
+                    <RemoteScreenPanel
+                      session={session}
+                      hostId={liveHost.id}
+                      hostLabel={hostDisplayName}
+                    />
 
-                      {activeSession ? (
-                        <div className="space-y-3">
-                          <div className="grid grid-cols-3 gap-2 text-xs">
-                            <div>
-                              <div className="text-[11px] text-slate-500 dark:text-slate-400">Игрок</div>
-                              <div className="font-medium text-slate-900 dark:text-white truncate">
-                                {selectedHost.user?.nickname || selectedHost.user?.login || `Сессия #${activeSession.id}`}
-                              </div>
-                            </div>
-                            <div>
-                              <div className="text-[11px] text-slate-500 dark:text-slate-400">Время (мин)</div>
-                              <div className="font-mono tabular-nums text-slate-900 dark:text-white">
-                                {Math.round((activeSession.elapsed ?? 0) / 60)} / {activeSession.time_left != null ? `ост. ${Math.round(activeSession.time_left / 60)}` : 'постоплата'}
-                              </div>
-                            </div>
-                            <div>
-                              <div className="text-[11px] text-slate-500 dark:text-slate-400">Сумма</div>
-                              <div className="font-mono tabular-nums text-slate-900 dark:text-white">
-                                {activeSession.total_cost ?? 0} ₽
-                              </div>
-                            </div>
-                          </div>
-
-                          <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-slate-100 dark:border-slate-800">
-                            {activeSession.id && (
-                              <button
-                                type="button"
-                                disabled={actionLoading}
-                                onClick={() => void handleStopActiveSession(activeSession.id!)}
-                                className="h-8 px-3 rounded-lg border border-red-200 dark:border-red-800 text-red-700 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30 text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap"
-                              >
-                                <Square className="w-3 h-3" />
-                                <span>Завершить сессию</span>
-                              </button>
-                            )}
-
-                            {activeSession.id && otherOnlineHosts.length > 0 && (
-                              <div className="flex items-center gap-1.5 flex-1 min-w-[200px]">
-                                <select
-                                  value={moveTargetHostId}
-                                  onChange={(e) => setMoveTargetHostId(e.target.value)}
-                                  className="flex-1 h-8 px-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0B0F17] text-xs"
-                                >
-                                  <option value="">Пересадить на ПК...</option>
-                                  {otherOnlineHosts.map((oh) => (
-                                    <option key={oh.id} value={String(oh.id)}>
-                                      {oh.alias || `ПК #${oh.position ?? oh.id}`}
-                                    </option>
-                                  ))}
-                                </select>
-                                <button
-                                  type="button"
-                                  disabled={actionLoading || !moveTargetHostId}
-                                  onClick={() => void handleMoveActiveSession(activeSession.id!)}
-                                  className="h-8 px-2.5 rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50 text-xs font-medium inline-flex items-center gap-1 whitespace-nowrap"
-                                >
-                                  <ArrowRightLeft className="w-3 h-3" />
-                                  <span>Пересадить</span>
-                                </button>
-                              </div>
-                            )}
-                          </div>
-                        </div>
-                      ) : (
-                        <div className="text-xs text-slate-500 dark:text-slate-400">
-                          Активной игровой сессии сейчас нет.
-                        </div>
-                      )}
-                    </div>
-
-                    {/* Remote Desktop / Screen Connection */}
+                    {/* Direct LAN Remote Desktop Links */}
                     <div className="p-4 rounded-xl border border-slate-200 dark:border-slate-800 space-y-3">
                       <div className="flex items-center justify-between gap-2 text-xs">
                         <div className="flex items-center gap-1.5 font-semibold text-slate-900 dark:text-white">
                           <Monitor className="w-3.5 h-3.5 text-blue-500" />
-                          <span>Удалённый экран (Remote Desktop)</span>
+                          <span>Прямое подключение по локальной сети</span>
                         </div>
                         <span className="font-mono text-slate-500 dark:text-slate-400">
                           {safeAddr || 'IP не указан'}
@@ -1910,14 +1785,14 @@ Write-Host "Правила для ${alias} обновлены."
                             className="h-8 px-3 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap"
                           >
                             <Download className="w-3.5 h-3.5" />
-                            <span>Подключиться по RDP (.rdp)</span>
+                            <span>RDP (.rdp)</span>
                           </button>
                           <a
                             href={`vnc://${safeAddr}`}
                             className="h-8 px-3 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap"
                           >
                             <ExternalLink className="w-3.5 h-3.5" />
-                            <span>Открыть VNC</span>
+                            <span>VNC</span>
                           </a>
                           <a
                             href={`rustdesk://${safeAddr}`}
@@ -1929,20 +1804,167 @@ Write-Host "Правила для ${alias} обновлены."
                         </div>
                       ) : (
                         <div className="text-xs text-slate-500 dark:text-slate-400">
-                          SmartShell не передал IP или DNS-имя этого ПК для прямого RDP/VNC подключения.
+                          SmartShell не передал IP или DNS-имя этого ПК.
                         </div>
                       )}
-                      <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
-                        API SmartShell в реальном времени передаёт заголовок активного окна и телеметрию, а
-                        просмотр и управление рабочим столом открывается по локальной сети через RDP / VNC / RustDesk.
-                      </p>
                     </div>
 
-                    {/* Quick Remote Message & Penalties */}
+                    {/* Hardware Specs */}
+                    {liveHost.info && (
+                      <div className="p-4 rounded-xl border border-slate-200 dark:border-slate-800 space-y-2 text-xs">
+                        <div className="flex items-center gap-1.5 font-semibold text-slate-900 dark:text-white">
+                          <Cpu className="w-3.5 h-3.5 text-slate-400" />
+                          <span>Конфигурация ПК</span>
+                        </div>
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 text-[11px] text-slate-600 dark:text-slate-300">
+                          <div>CPU: {liveHost.info.processor || '—'}</div>
+                          <div>GPU: {liveHost.info.video || '—'}</div>
+                          <div>RAM: {liveHost.info.ram || '—'}</div>
+                          <div className="flex items-center gap-1">
+                            <HardDrive className="w-3 h-3 shrink-0" />
+                            <span className="truncate">{liveHost.info.disc || '—'}</span>
+                          </div>
+                          <div>Версия Shell: {liveHost.info.shell_version || '—'}</div>
+                          <div>DNS: {liveHost.dns_name || '—'}</div>
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Per-Host Live Events */}
+                    <div className="p-4 rounded-xl border border-slate-200 dark:border-slate-800 space-y-2">
+                      <div className="text-xs font-semibold text-slate-900 dark:text-white">
+                        Последние события этой станции
+                      </div>
+                      {hostEvents.length === 0 ? (
+                        <div className="text-xs text-slate-500 dark:text-slate-400">
+                          Недавних событий по этому ПК не найдено.
+                        </div>
+                      ) : (
+                        <div className="divide-y divide-slate-100 dark:divide-slate-800 max-h-48 overflow-y-auto text-xs">
+                          {hostEvents.map((ev) => (
+                            <div key={ev.id} className="py-2 flex items-start justify-between gap-3">
+                              <div className="min-w-0">
+                                <div className="text-slate-800 dark:text-slate-200">
+                                  {ev.description || ev.type || 'Событие'}
+                                </div>
+                                {ev.initiator && (
+                                  <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                                    {ev.initiator.nickname || ev.initiator.login}
+                                  </div>
+                                )}
+                              </div>
+                              <div className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400 shrink-0">
+                                {ev.created_at || ''}
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                )}
+
+                {drawerTab === 'control' && (
+                  <div className="space-y-4">
+                    {/* Access, Service & Power */}
+                    <div className="p-4 rounded-xl border border-slate-200 dark:border-slate-800 space-y-3">
+                      <div className="flex items-center justify-between text-xs">
+                        <span className="font-semibold text-slate-900 dark:text-white">
+                          Оболочка и питание
+                        </span>
+                        <span className="font-mono text-slate-500 dark:text-slate-400">
+                          {selectedHost.shell_mode || 'NORMAL'}
+                        </span>
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                        <button
+                          type="button"
+                          disabled={actionLoading}
+                          onClick={() =>
+                            void handleHostRemoteCommand(
+                              'ALLOW_ADMIN_MODE',
+                              'Включён высокий доступ (режим администратора)'
+                            )
+                          }
+                          className="h-9 px-3 rounded-lg bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white text-xs font-medium inline-flex items-center justify-center gap-1.5"
+                        >
+                          <ShieldAlert className="w-3.5 h-3.5" />
+                          <span>Высокий доступ</span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={actionLoading}
+                          onClick={() =>
+                            void handleHostRemoteCommand(
+                              'DISABLE_SHELL',
+                              'Выполнено отключение оболочки (выход на рабочий стол)'
+                            )
+                          }
+                          className="h-9 px-3 rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-60 text-slate-900 dark:text-white text-xs font-medium inline-flex items-center justify-center gap-1.5"
+                        >
+                          <MonitorOff className="w-3.5 h-3.5" />
+                          <span>Рабочий стол</span>
+                        </button>
+                      </div>
+
+                      <button
+                        type="button"
+                        disabled={actionLoading}
+                        onClick={() => void handleToggleServiceMode()}
+                        className="w-full h-9 px-3 rounded-lg border border-slate-200 dark:border-slate-800 hover:bg-slate-50 dark:hover:bg-slate-800 text-xs font-medium inline-flex items-center justify-center gap-2"
+                      >
+                        <Wrench className="w-3.5 h-3.5 text-amber-500" />
+                        <span>
+                          {selectedHost.in_service ? 'Вывести из обслуживания' : 'Перевести в обслуживание'}
+                        </span>
+                      </button>
+
+                      <div className="grid grid-cols-2 gap-2">
+                        <button
+                          type="button"
+                          disabled={actionLoading}
+                          onClick={() => void handleHostRemoteCommand('WAKE', 'Отправлен Wake-on-LAN сигнал включения')}
+                          className="h-9 px-3 rounded-lg border border-emerald-200 dark:border-emerald-800 text-emerald-700 dark:text-emerald-400 hover:bg-emerald-50 dark:hover:bg-emerald-950/30 disabled:opacity-60 text-xs font-medium inline-flex items-center justify-center gap-1.5 whitespace-nowrap"
+                        >
+                          <Power className="w-3.5 h-3.5" />
+                          <span>Включить ПК</span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={actionLoading}
+                          onClick={() => void handleHostRemoteCommand('SHUTDOWN', 'Отправлена команда выключения')}
+                          className="h-9 px-3 rounded-lg border border-red-200 dark:border-red-800 text-red-700 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30 disabled:opacity-60 text-xs font-medium inline-flex items-center justify-center gap-1.5 whitespace-nowrap"
+                        >
+                          <Power className="w-3.5 h-3.5" />
+                          <span>Выключить ПК</span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={actionLoading}
+                          onClick={() => void handleHostRemoteCommand('REBOOT', 'Отправлена перезагрузка')}
+                          className="h-9 px-3 rounded-lg border border-slate-200 dark:border-slate-800 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-60 text-xs font-medium inline-flex items-center justify-center gap-1.5 whitespace-nowrap"
+                        >
+                          <RefreshCw className="w-3.5 h-3.5" />
+                          <span>Перезагрузить</span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={actionLoading}
+                          onClick={() => void handleHostRemoteCommand('LOGOFF', 'Завершён сеанс Windows')}
+                          className="h-9 px-3 rounded-lg border border-slate-200 dark:border-slate-800 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-60 text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap"
+                        >
+                          <LogOut className="w-3.5 h-3.5" />
+                          <span>Выход Windows</span>
+                        </button>
+                      </div>
+                    </div>
+
+                    {/* Message, Penalties & RUN */}
                     <div className="p-4 rounded-xl border border-slate-200 dark:border-slate-800 space-y-3">
                       <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-900 dark:text-white">
                         <MessageSquare className="w-3.5 h-3.5 text-blue-500" />
-                        <span>Сообщение на экран и быстрые команды</span>
+                        <span>Сообщение, штраф и запуск команды</span>
                       </div>
 
                       <div className="flex gap-2">
@@ -2004,7 +2026,7 @@ Write-Host "Правила для ${alias} обновлены."
                       <div className="pt-2 border-t border-slate-100 dark:border-slate-800 space-y-2">
                         <div className="flex items-center gap-1.5 text-xs font-medium text-slate-700 dark:text-slate-300">
                           <Terminal className="w-3.5 h-3.5" />
-                          <span>Запуск шаблона / команды на ПК (RUN)</span>
+                          <span>Запуск шаблона / команды (RUN)</span>
                         </div>
                         <div className="flex flex-wrap gap-2">
                           {templates.length > 0 && (
@@ -2046,390 +2068,321 @@ Write-Host "Правила для ${alias} обновлены."
                       </div>
                     </div>
 
-                    {/* Hardware Specs */}
-                    {liveHost.info && (
-                      <div className="p-4 rounded-xl border border-slate-200 dark:border-slate-800 space-y-2 text-xs">
-                        <div className="flex items-center gap-1.5 font-semibold text-slate-900 dark:text-white">
-                          <Cpu className="w-3.5 h-3.5 text-slate-400" />
-                          <span>Конфигурация ПК</span>
-                        </div>
-                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 text-[11px] text-slate-600 dark:text-slate-300">
-                          <div>CPU: {liveHost.info.processor || '—'}</div>
-                          <div>GPU: {liveHost.info.video || '—'}</div>
-                          <div>RAM: {liveHost.info.ram || '—'}</div>
-                          <div className="flex items-center gap-1">
-                            <HardDrive className="w-3 h-3 shrink-0" />
-                            <span className="truncate">{liveHost.info.disc || '—'}</span>
-                          </div>
-                          <div>Версия Shell: {liveHost.info.shell_version || '—'}</div>
-                          <div>DNS: {liveHost.dns_name || '—'}</div>
-                        </div>
+                    {/* Host Note (single place to create PC notes) */}
+                    <form
+                      onSubmit={handleSaveNote}
+                      className="p-4 rounded-xl border border-slate-200 dark:border-slate-800 space-y-3"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-semibold text-slate-900 dark:text-white flex items-center gap-1.5">
+                          <StickyNote className="w-3.5 h-3.5 text-amber-500" />
+                          <span>Заметка по ПК для сменщиков</span>
+                        </span>
+                        <select
+                          value={noteSeverity}
+                          onChange={(e) => setNoteSeverity(e.target.value as typeof noteSeverity)}
+                          className="h-7 px-2 rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0B0F17] text-[11px]"
+                        >
+                          <option value="info">Инфо</option>
+                          <option value="warning">Внимание</option>
+                          <option value="urgent">Срочно</option>
+                        </select>
                       </div>
-                    )}
-
-                    {/* Per-Host Live Events */}
-                    <div className="p-4 rounded-xl border border-slate-200 dark:border-slate-800 space-y-2">
-                      <div className="text-xs font-semibold text-slate-900 dark:text-white">
-                        Последние события этой станции
+                      <div className="flex gap-2">
+                        <input
+                          type="text"
+                          required
+                          value={noteText}
+                          onChange={(e) => setNoteText(e.target.value)}
+                          placeholder="Например: левый наушник тише..."
+                          className="flex-1 h-9 px-3 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0B0F17] text-xs"
+                        />
+                        <button
+                          type="submit"
+                          className="h-9 px-3 rounded-lg bg-slate-900 dark:bg-slate-800 hover:bg-slate-800 dark:hover:bg-slate-700 text-white text-xs font-medium whitespace-nowrap"
+                        >
+                          Сохранить
+                        </button>
                       </div>
-                      {hostEvents.length === 0 ? (
-                        <div className="text-xs text-slate-500 dark:text-slate-400">
-                          Недавних событий по этому ПК не найдено.
-                        </div>
-                      ) : (
-                        <div className="divide-y divide-slate-100 dark:divide-slate-800 max-h-48 overflow-y-auto text-xs">
-                          {hostEvents.map((ev) => (
-                            <div key={ev.id} className="py-2 flex items-start justify-between gap-3">
-                              <div className="min-w-0">
-                                <div className="text-slate-800 dark:text-slate-200">
-                                  {ev.description || ev.type || 'Событие'}
-                                </div>
-                                {ev.initiator && (
-                                  <div className="text-[11px] text-slate-500 dark:text-slate-400">
-                                    {ev.initiator.nickname || ev.initiator.login}
-                                  </div>
-                                )}
-                              </div>
-                              <div className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400 shrink-0">
-                                {ev.created_at || ''}
-                              </div>
-                            </div>
-                          ))}
-                        </div>
-                      )}
-                    </div>
+                    </form>
                   </div>
                 )}
 
-              {drawerTab === 'rules' && (() => {
-                const rule = getHostRule(liveHost.id);
-                return (
+                {drawerTab === 'session' && (
                   <div className="space-y-4">
+                    {/* Active session block */}
                     <div className="p-4 rounded-xl border border-slate-200 dark:border-slate-800 space-y-3">
-                      <div className="flex items-center justify-between gap-3">
-                        <div>
-                          <div className="text-sm font-semibold text-slate-900 dark:text-white">
-                            Профиль правил на {hostDisplayName}
+                      <div className="flex items-center justify-between gap-2 text-xs">
+                        <span className="font-semibold text-slate-900 dark:text-white">
+                          Текущая сессия
+                        </span>
+                        <span className="font-mono text-slate-500 dark:text-slate-400">
+                          {liveHost.locked ? 'Экран заблокирован' : 'Экран открыт'}
+                        </span>
+                      </div>
+
+                      {activeSession ? (
+                        <div className="space-y-3">
+                          <div className="grid grid-cols-3 gap-2 text-xs">
+                            <div>
+                              <div className="text-[11px] text-slate-500 dark:text-slate-400">Игрок</div>
+                              <div className="font-medium text-slate-900 dark:text-white truncate">
+                                {selectedHost.user?.nickname || selectedHost.user?.login || `Сессия #${activeSession.id}`}
+                              </div>
+                            </div>
+                            <div>
+                              <div className="text-[11px] text-slate-500 dark:text-slate-400">Время (мин)</div>
+                              <div className="font-mono tabular-nums text-slate-900 dark:text-white">
+                                {Math.round((activeSession.elapsed ?? 0) / 60)} / {activeSession.time_left != null ? `ост. ${Math.round(activeSession.time_left / 60)}` : 'постоплата'}
+                              </div>
+                            </div>
+                            <div>
+                              <div className="text-[11px] text-slate-500 dark:text-slate-400">Сумма</div>
+                              <div className="font-mono tabular-nums text-slate-900 dark:text-white">
+                                {activeSession.total_cost ?? 0} ₽
+                              </div>
+                            </div>
                           </div>
-                          <div className="text-xs text-slate-500 dark:text-slate-400 font-mono tabular-nums">
-                            {rule.lastAppliedAt
-                              ? `Последнее уведомление: ${rule.lastAppliedAt}`
-                              : 'Уведомления ещё не отправлялись'}
+
+                          <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-slate-100 dark:border-slate-800">
+                            {activeSession.id && (
+                              <button
+                                type="button"
+                                disabled={actionLoading}
+                                onClick={() => void handleStopActiveSession(activeSession.id!)}
+                                className="h-8 px-3 rounded-lg border border-red-200 dark:border-red-800 text-red-700 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30 text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap"
+                              >
+                                <Square className="w-3 h-3" />
+                                <span>Завершить</span>
+                              </button>
+                            )}
+
+                            {activeSession.id && otherOnlineHosts.length > 0 && (
+                              <div className="flex items-center gap-1.5 flex-1 min-w-[200px]">
+                                <select
+                                  value={moveTargetHostId}
+                                  onChange={(e) => setMoveTargetHostId(e.target.value)}
+                                  className="flex-1 h-8 px-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0B0F17] text-xs"
+                                >
+                                  <option value="">Пересадить на ПК...</option>
+                                  {otherOnlineHosts.map((oh) => (
+                                    <option key={oh.id} value={String(oh.id)}>
+                                      {oh.alias || `ПК #${oh.position ?? oh.id}`}
+                                    </option>
+                                  ))}
+                                </select>
+                                <button
+                                  type="button"
+                                  disabled={actionLoading || !moveTargetHostId}
+                                  onClick={() => void handleMoveActiveSession(activeSession.id!)}
+                                  className="h-8 px-2.5 rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50 text-xs font-medium inline-flex items-center gap-1 whitespace-nowrap"
+                                >
+                                  <ArrowRightLeft className="w-3 h-3" />
+                                  <span>Пересадить</span>
+                                </button>
+                              </div>
+                            )}
                           </div>
                         </div>
-                        <button
-                          type="button"
-                          role="switch"
-                          aria-checked={rule.rulesEnabled}
-                          onClick={() =>
-                            onUpdateHostRule?.(liveHost.id, {rulesEnabled: !rule.rulesEnabled})
-                          }
-                          className={`w-11 h-6 rounded-full relative transition-colors shrink-0 ${
-                            rule.rulesEnabled
-                              ? 'bg-blue-600'
-                              : 'bg-slate-300 dark:bg-slate-700'
-                          }`}
-                        >
-                          <span
-                            className={`absolute top-0.5 w-5 h-5 rounded-full bg-white transition-transform ${
-                              rule.rulesEnabled ? 'left-5' : 'left-0.5'
-                            }`}
-                          />
-                        </button>
-                      </div>
-
-                      <div className="divide-y divide-slate-100 dark:divide-slate-800 pt-2 border-t border-slate-100 dark:border-slate-800 text-xs">
-                        {[
-                          {
-                            key: 'blockInstallers' as const,
-                            title: 'Запретить установку новых приложений',
-                          },
-                          {
-                            key: 'blockDownloads' as const,
-                            title: 'Запретить загрузку файлов из браузеров',
-                          },
-                          {
-                            key: 'autoAllowMic' as const,
-                            title: 'Авторазрешение микрофона и браузеров',
-                          },
-                          {
-                            key: 'profanityMonitor' as const,
-                            title: 'Контроль нецензурной лексики',
-                          },
-                        ].map((item) => (
-                          <label
-                            key={item.key}
-                            className="py-2.5 flex items-center justify-between gap-3 cursor-pointer"
-                          >
-                            <span className="text-slate-700 dark:text-slate-200">{item.title}</span>
-                            <input
-                              type="checkbox"
-                              checked={rule[item.key]}
-                              onChange={(e) =>
-                                onUpdateHostRule?.(liveHost.id, {[item.key]: e.target.checked})
-                              }
-                              className="w-4 h-4 rounded border-slate-300 text-blue-600"
-                            />
-                          </label>
-                        ))}
-                      </div>
-                    </div>
-
-                    <div className="flex flex-wrap gap-2">
-                      <button
-                        type="button"
-                        disabled={actionLoading}
-                        onClick={() => void handleNotifyRuleHost(liveHost)}
-                        className="h-9 px-3 rounded-lg bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white text-xs font-medium whitespace-nowrap"
-                      >
-                        {actionLoading ? 'Отправка...' : 'Уведомить о профиле'}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => handleDownloadSingleHostPolicyPs1(liveHost)}
-                        className="h-9 px-3 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap"
-                      >
-                        <Download className="w-3.5 h-3.5" />
-                        <span>Скачать .ps1 для {hostDisplayName}</span>
-                      </button>
-                      {onOpenPermissionsLauncher && (
-                        <button
-                          type="button"
-                          onClick={() => onOpenPermissionsLauncher(hostDisplayName)}
-                          className="h-9 px-3 rounded-lg border border-emerald-200 dark:border-emerald-800 text-emerald-700 dark:text-emerald-400 hover:bg-emerald-50 dark:hover:bg-emerald-950/30 text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap"
-                        >
-                          <ExternalLink className="w-3.5 h-3.5" />
-                          <span>Правила, разрешения и голосовая модерация</span>
-                        </button>
+                      ) : (
+                        <div className="text-xs text-slate-500 dark:text-slate-400">
+                          Активной игровой сессии сейчас нет.
+                        </div>
                       )}
                     </div>
-                  </div>
-                );
-              })()}
 
-              {drawerTab === 'session' && (
-                <form onSubmit={handleStartSession} className="space-y-4">
-                  <div>
-                    <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
-                      ID клиента (user_id)
-                    </label>
-                    <input
-                      type="text"
-                      inputMode="numeric"
-                      required
-                      value={userIdInput}
-                      onChange={(e) => setUserIdInput(e.target.value)}
-                      placeholder="Например, 1478729"
-                      className="w-full h-10 px-3 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0B0F17] text-sm font-mono tabular-nums"
-                    />
-                  </div>
-                  <label className="flex items-center gap-2.5 text-xs text-slate-700 dark:text-slate-300 cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={postPaid}
-                      onChange={(e) => setPostPaid(e.target.checked)}
-                      className="w-4 h-4 rounded border-slate-300 text-blue-600"
-                    />
-                    <span>Режим постоплаты (post_paid)</span>
-                  </label>
-                  <button
-                    type="submit"
-                    disabled={actionLoading}
-                    className="w-full h-10 px-4 rounded-lg bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white text-sm font-medium inline-flex items-center justify-center gap-2"
-                  >
-                    <Play className="w-4 h-4" />
-                    <span>{actionLoading ? 'Запуск...' : 'Запустить сессию'}</span>
-                  </button>
-                </form>
-              )}
-
-              {drawerTab === 'access' && (
-                <div className="space-y-3">
-                  <div className="text-xs text-slate-500 dark:text-slate-400">
-                    Текущий режим оболочки:{' '}
-                    <span className="font-mono text-slate-900 dark:text-white">
-                      {selectedHost.shell_mode || 'NORMAL'}
-                    </span>
-                  </div>
-
-                  <button
-                    type="button"
-                    disabled={actionLoading}
-                    onClick={() =>
-                      void handleHostRemoteCommand(
-                        'ALLOW_ADMIN_MODE',
-                        'Включён высокий доступ (режим администратора)'
-                      )
-                    }
-                    className="w-full h-10 px-4 rounded-lg bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white text-xs font-medium inline-flex items-center justify-center gap-2"
-                  >
-                    <ShieldAlert className="w-4 h-4" />
-                    <span>Запустить с высоким доступом</span>
-                  </button>
-
-                  <button
-                    type="button"
-                    disabled={actionLoading}
-                    onClick={() =>
-                      void handleHostRemoteCommand(
-                        'DISABLE_SHELL',
-                        'Выполнено отключение оболочки (выход на рабочий стол)'
-                      )
-                    }
-                    className="w-full h-10 px-4 rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-60 text-slate-900 dark:text-white text-xs font-medium inline-flex items-center justify-center gap-2"
-                  >
-                    <MonitorOff className="w-4 h-4" />
-                    <span>Выйти на рабочий стол (DISABLE_SHELL)</span>
-                  </button>
-
-                  <div className="pt-2 border-t border-slate-200 dark:border-slate-800 space-y-2">
-                    <button
-                      type="button"
-                      disabled={actionLoading}
-                      onClick={() => void handleToggleServiceMode()}
-                      className="w-full h-9 px-3 rounded-lg border border-slate-200 dark:border-slate-800 hover:bg-slate-50 dark:hover:bg-slate-800 text-xs font-medium inline-flex items-center justify-center gap-2"
+                    {/* Start Session */}
+                    <form
+                      onSubmit={handleStartSession}
+                      className="p-4 rounded-xl border border-slate-200 dark:border-slate-800 space-y-3"
                     >
-                      <Wrench className="w-3.5 h-3.5 text-amber-500" />
-                      <span>
-                        {selectedHost.in_service ? 'Вывести из обслуживания' : 'Перевести в обслуживание'}
-                      </span>
-                    </button>
+                      <div className="text-xs font-semibold text-slate-900 dark:text-white">
+                        Запустить новую сессию
+                      </div>
+                      <input
+                        type="text"
+                        inputMode="numeric"
+                        required
+                        value={userIdInput}
+                        onChange={(e) => setUserIdInput(e.target.value)}
+                        placeholder="ID клиента (user_id), напр. 1478729"
+                        className="w-full h-9 px-3 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0B0F17] text-xs font-mono tabular-nums"
+                      />
+                      <label className="flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={postPaid}
+                          onChange={(e) => setPostPaid(e.target.checked)}
+                          className="w-4 h-4 rounded border-slate-300 text-blue-600"
+                        />
+                        <span>Режим постоплаты (post_paid)</span>
+                      </label>
+                      <button
+                        type="submit"
+                        disabled={actionLoading}
+                        className="w-full h-9 px-4 rounded-lg bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white text-xs font-medium inline-flex items-center justify-center gap-2"
+                      >
+                        <Play className="w-3.5 h-3.5" />
+                        <span>{actionLoading ? 'Запуск...' : 'Запустить сессию'}</span>
+                      </button>
+                    </form>
 
-                    <div className="grid grid-cols-2 gap-2">
+                    {/* Quick Booking */}
+                    <form
+                      onSubmit={handleBookHost}
+                      className="p-4 rounded-xl border border-slate-200 dark:border-slate-800 space-y-3"
+                    >
+                      <div className="text-xs font-semibold text-slate-900 dark:text-white">
+                        Быстрая бронь этого ПК
+                      </div>
+                      <input
+                        type="text"
+                        inputMode="numeric"
+                        required
+                        value={bookingClientId}
+                        onChange={(e) => setBookingClientId(e.target.value)}
+                        placeholder="ID клиента"
+                        className="w-full h-9 px-3 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0B0F17] text-xs font-mono tabular-nums"
+                      />
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                        <input
+                          type="text"
+                          required
+                          value={bookingFrom}
+                          onChange={(e) => setBookingFrom(e.target.value)}
+                          placeholder="ГГГГ-ММ-ДД ЧЧ:ММ:СС"
+                          className="w-full h-9 px-2.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0B0F17] text-xs font-mono tabular-nums"
+                        />
+                        <input
+                          type="text"
+                          required
+                          value={bookingTo}
+                          onChange={(e) => setBookingTo(e.target.value)}
+                          placeholder="ГГГГ-ММ-ДД ЧЧ:ММ:СС"
+                          className="w-full h-9 px-2.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0B0F17] text-xs font-mono tabular-nums"
+                        />
+                      </div>
                       <button
-                        type="button"
+                        type="submit"
                         disabled={actionLoading}
-                        onClick={() => void handleHostRemoteCommand('WAKE', 'Отправлен Wake-on-LAN сигнал включения')}
-                        className="h-9 px-3 rounded-lg border border-emerald-200 dark:border-emerald-800 text-emerald-700 dark:text-emerald-400 hover:bg-emerald-50 dark:hover:bg-emerald-950/30 disabled:opacity-60 text-xs font-medium inline-flex items-center justify-center gap-1.5 whitespace-nowrap"
+                        className="w-full h-9 px-4 rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-60 text-xs font-medium inline-flex items-center justify-center gap-2"
                       >
-                        <Power className="w-3.5 h-3.5" />
-                        <span>Включить ПК</span>
+                        <CalendarPlus className="w-3.5 h-3.5" />
+                        <span>{actionLoading ? 'Создание...' : 'Забронировать ПК'}</span>
                       </button>
-                      <button
-                        type="button"
-                        disabled={actionLoading}
-                        onClick={() => void handleHostRemoteCommand('SHUTDOWN', 'Отправлена команда выключения')}
-                        className="h-9 px-3 rounded-lg border border-red-200 dark:border-red-800 text-red-700 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30 disabled:opacity-60 text-xs font-medium inline-flex items-center justify-center gap-1.5 whitespace-nowrap"
-                      >
-                        <Power className="w-3.5 h-3.5" />
-                        <span>Выключить ПК</span>
-                      </button>
-                      <button
-                        type="button"
-                        disabled={actionLoading}
-                        onClick={() => void handleHostRemoteCommand('REBOOT', 'Отправлена перезагрузка')}
-                        className="h-9 px-3 rounded-lg border border-slate-200 dark:border-slate-800 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-60 text-xs font-medium inline-flex items-center justify-center gap-1.5 whitespace-nowrap"
-                      >
-                        <RefreshCw className="w-3.5 h-3.5" />
-                        <span>Перезагрузить</span>
-                      </button>
-                      <button
-                        type="button"
-                        disabled={actionLoading}
-                        onClick={() => void handleHostRemoteCommand('LOGOFF', 'Завершён сеанс Windows')}
-                        className="h-9 px-3 rounded-lg border border-slate-200 dark:border-slate-800 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-60 text-xs font-medium inline-flex items-center justify-center gap-1.5 whitespace-nowrap"
-                      >
-                        <LogOut className="w-3.5 h-3.5" />
-                        <span>Выход Windows</span>
-                      </button>
+                    </form>
+                  </div>
+                )}
+
+                {drawerTab === 'rules' && (() => {
+                  const rule = getHostRule(liveHost.id);
+                  return (
+                    <div className="space-y-4">
+                      <div className="p-4 rounded-xl border border-slate-200 dark:border-slate-800 space-y-3">
+                        <div className="flex items-center justify-between gap-3">
+                          <div>
+                            <div className="text-sm font-semibold text-slate-900 dark:text-white">
+                              Профиль правил на {hostDisplayName}
+                            </div>
+                            <div className="text-xs text-slate-500 dark:text-slate-400 font-mono tabular-nums">
+                              {rule.lastAppliedAt
+                                ? `Последнее уведомление: ${rule.lastAppliedAt}`
+                                : 'Уведомления ещё не отправлялись'}
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            role="switch"
+                            aria-checked={rule.rulesEnabled}
+                            onClick={() =>
+                              onUpdateHostRule?.(liveHost.id, {rulesEnabled: !rule.rulesEnabled})
+                            }
+                            className={`w-11 h-6 rounded-full relative transition-colors shrink-0 ${
+                              rule.rulesEnabled
+                                ? 'bg-blue-600'
+                                : 'bg-slate-300 dark:bg-slate-700'
+                            }`}
+                          >
+                            <span
+                              className={`absolute top-0.5 w-5 h-5 rounded-full bg-white transition-transform ${
+                                rule.rulesEnabled ? 'left-5' : 'left-0.5'
+                              }`}
+                            />
+                          </button>
+                        </div>
+
+                        <div className="divide-y divide-slate-100 dark:divide-slate-800 pt-2 border-t border-slate-100 dark:border-slate-800 text-xs">
+                          {[
+                            {
+                              key: 'blockInstallers' as const,
+                              title: 'Запретить установку новых приложений',
+                            },
+                            {
+                              key: 'blockDownloads' as const,
+                              title: 'Запретить загрузку файлов из браузеров',
+                            },
+                            {
+                              key: 'autoAllowMic' as const,
+                              title: 'Авторазрешение микрофона и браузеров',
+                            },
+                            {
+                              key: 'profanityMonitor' as const,
+                              title: 'Контроль нецензурной лексики',
+                            },
+                          ].map((item) => (
+                            <label
+                              key={item.key}
+                              className="py-2.5 flex items-center justify-between gap-3 cursor-pointer"
+                            >
+                              <span className="text-slate-700 dark:text-slate-200">{item.title}</span>
+                              <input
+                                type="checkbox"
+                                checked={rule[item.key]}
+                                onChange={(e) =>
+                                  onUpdateHostRule?.(liveHost.id, {[item.key]: e.target.checked})
+                                }
+                                className="w-4 h-4 rounded border-slate-300 text-blue-600"
+                              />
+                            </label>
+                          ))}
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap gap-2">
+                        <button
+                          type="button"
+                          disabled={actionLoading}
+                          onClick={() => void handleNotifyRuleHost(liveHost)}
+                          className="h-9 px-3 rounded-lg bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white text-xs font-medium whitespace-nowrap"
+                        >
+                          {actionLoading ? 'Отправка...' : 'Уведомить о профиле'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleDownloadSingleHostPolicyPs1(liveHost)}
+                          className="h-9 px-3 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap"
+                        >
+                          <Download className="w-3.5 h-3.5" />
+                          <span>Скачать .ps1</span>
+                        </button>
+                        {onOpenPermissionsLauncher && (
+                          <button
+                            type="button"
+                            onClick={() => onOpenPermissionsLauncher(hostDisplayName)}
+                            className="h-9 px-3 rounded-lg border border-emerald-200 dark:border-emerald-800 text-emerald-700 dark:text-emerald-400 hover:bg-emerald-50 dark:hover:bg-emerald-950/30 text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap"
+                          >
+                            <ExternalLink className="w-3.5 h-3.5" />
+                            <span>Политики Windows и лексика</span>
+                          </button>
+                        )}
+                      </div>
                     </div>
-                  </div>
-                </div>
-              )}
-
-              {drawerTab === 'booking' && (
-                <form onSubmit={handleBookHost} className="space-y-4">
-                  <div>
-                    <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
-                      ID клиента
-                    </label>
-                    <input
-                      type="text"
-                      inputMode="numeric"
-                      required
-                      value={bookingClientId}
-                      onChange={(e) => setBookingClientId(e.target.value)}
-                      placeholder="Например, 1478729"
-                      className="w-full h-10 px-3 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0B0F17] text-sm font-mono tabular-nums"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
-                      Начало (ГГГГ-ММ-ДД ЧЧ:ММ:СС)
-                    </label>
-                    <input
-                      type="text"
-                      required
-                      value={bookingFrom}
-                      onChange={(e) => setBookingFrom(e.target.value)}
-                      className="w-full h-10 px-3 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0B0F17] text-xs font-mono tabular-nums"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
-                      Окончание (ГГГГ-ММ-ДД ЧЧ:ММ:СС)
-                    </label>
-                    <input
-                      type="text"
-                      required
-                      value={bookingTo}
-                      onChange={(e) => setBookingTo(e.target.value)}
-                      className="w-full h-10 px-3 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0B0F17] text-xs font-mono tabular-nums"
-                    />
-                  </div>
-                  <button
-                    type="submit"
-                    disabled={actionLoading}
-                    className="w-full h-10 px-4 rounded-lg bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white text-sm font-medium inline-flex items-center justify-center gap-2"
-                  >
-                    <CalendarPlus className="w-4 h-4" />
-                    <span>{actionLoading ? 'Создание...' : 'Забронировать ПК'}</span>
-                  </button>
-                </form>
-              )}
-
-              {drawerTab === 'note' && (
-                <form onSubmit={handleSaveNote} className="space-y-4">
-                  <div>
-                    <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
-                      Приоритет заметки
-                    </label>
-                    <select
-                      value={noteSeverity}
-                      onChange={(e) => setNoteSeverity(e.target.value as typeof noteSeverity)}
-                      className="w-full h-10 px-3 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0B0F17] text-xs"
-                    >
-                      <option value="info">Информация</option>
-                      <option value="warning">Требует внимания</option>
-                      <option value="urgent">Срочный ремонт</option>
-                    </select>
-                  </div>
-                  <div>
-                    <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
-                      Комментарий для сменщиков
-                    </label>
-                    <textarea
-                      rows={3}
-                      required
-                      value={noteText}
-                      onChange={(e) => setNoteText(e.target.value)}
-                      placeholder="Например: левый наушник тише, проверить кабель..."
-                      className="w-full p-3 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0B0F17] text-sm"
-                    />
-                  </div>
-                  <button
-                    type="submit"
-                    className="w-full h-10 px-4 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-sm font-medium inline-flex items-center justify-center gap-2"
-                  >
-                    <StickyNote className="w-4 h-4" />
-                    <span>Сохранить заметку</span>
-                  </button>
-                </form>
-              )}
+                  );
+                })()}
             </div>
 
             <div className="pt-4 border-t border-slate-200 dark:border-slate-800 text-xs text-slate-500 dark:text-slate-400">
-              Телеметрия, активное окно, сессии и удалённые команды работают напрямую через GraphQL API SmartShell.
+              Всё управление станцией, живой экран, сессии, правила и заметки объединены здесь.
             </div>
           </div>
         </div>

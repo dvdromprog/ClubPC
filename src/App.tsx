@@ -8,6 +8,7 @@ import {
   Monitor,
   Moon,
   Package,
+  QrCode,
   RefreshCw,
   Shield,
   Sun,
@@ -24,6 +25,7 @@ import {HallView} from './components/HallView';
 import {LoginScreen} from './components/LoginScreen';
 import {PoliciesView} from './components/PoliciesView';
 import {PWAInstallButton} from './components/PWAInstallButton';
+import {SberQrPaymentView} from './components/SberQrPaymentView';
 import {ShiftOpsView} from './components/ShiftOpsView';
 import {
   claimHandoffSession,
@@ -73,7 +75,8 @@ const TAB_TITLES: Record<ActiveTab, string> = {
   bookings: 'Бронирования',
   clients: 'Клиенты и баланс',
   catalog: 'Бар и тарифы',
-  policies: 'Защита и правила ПК',
+  payments: 'Оплата QR Сбер',
+  policies: 'Политики Windows и лексика',
   shift: 'Операции смены',
   console: 'GraphQL консоль',
 };
@@ -233,7 +236,7 @@ export default function App() {
     if (typeof window === 'undefined') return;
     const params = new URLSearchParams(window.location.search);
     const rawTab = params.get('tab');
-    const validTabs: ActiveTab[] = ['hall', 'bookings', 'clients', 'catalog', 'policies', 'shift', 'console'];
+    const validTabs: ActiveTab[] = ['hall', 'bookings', 'clients', 'catalog', 'payments', 'policies', 'shift', 'console'];
     const parsedTab = rawTab && validTabs.includes(rawTab as ActiveTab) ? (rawTab as ActiveTab) : undefined;
 
     const rawSub = params.get('subtab');
@@ -298,7 +301,7 @@ export default function App() {
     } else if (activeTab === 'bookings' && !bookingsLoaded && !bookingsLoading && !bookingsError) {
       void loadBookingsData(session);
     } else if (
-      activeTab === 'catalog' &&
+      (activeTab === 'catalog' || activeTab === 'payments') &&
       !catalogLoaded &&
       !catalogLoading &&
       !catalogError
@@ -465,10 +468,11 @@ export default function App() {
     hiddenForClient?: boolean;
   }> = [
     {id: 'hall', label: 'Зал и ПК', icon: Monitor, requiresAuth: true, hiddenForClient: true},
+    {id: 'payments', label: 'Оплата QR Сбер', icon: QrCode, requiresAuth: true, hiddenForClient: true},
     {id: 'bookings', label: isClientAccount ? 'Мои брони' : 'Бронирования', icon: Calendar, requiresAuth: true},
     {id: 'clients', label: isClientAccount ? 'Мой профиль' : 'Клиенты и баланс', icon: Users, requiresAuth: true},
     {id: 'catalog', label: 'Бар и тарифы', icon: Package, requiresAuth: true, hiddenForClient: true},
-    {id: 'policies', label: 'Защита и правила ПК', icon: Shield, requiresAuth: false, hiddenForClient: true},
+    {id: 'policies', label: 'Политики и лексика', icon: Shield, requiresAuth: false, hiddenForClient: true},
     {id: 'shift', label: 'Операции смены', icon: ClipboardCheck, requiresAuth: false},
     {id: 'console', label: 'GraphQL консоль', icon: Terminal, requiresAuth: true},
   ];
@@ -766,6 +770,14 @@ export default function App() {
             />
           )}
 
+          {activeTab === 'payments' && session && !isClientAccount && (
+            <SberQrPaymentView
+              session={session}
+              goods={goods}
+              services={services}
+            />
+          )}
+
           {activeTab === 'policies' && !isClientAccount && (
             <PoliciesView
               session={session}
@@ -774,7 +786,7 @@ export default function App() {
               hostRuleProfiles={hostRuleProfiles}
               onUpdateHostRule={handleUpdateHostRuleProfile}
               onBulkUpdateHostRules={handleBulkUpdateHostRuleProfiles}
-              initialSubTab={launchIntent.subTab}
+              initialSubTab="restrictions"
               onRefreshHosts={() => {
                 if (session) void loadHallData(session);
               }}
@@ -788,7 +800,6 @@ export default function App() {
               onAddChecklistItem={handleAddChecklistItem}
               onResetChecklist={handleResetChecklist}
               hostNotes={hostNotes}
-              onAddHostNote={handleAddHostNote}
               onDeleteHostNote={handleDeleteHostNote}
             />
           )}

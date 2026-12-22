@@ -159,7 +159,15 @@ export interface ServiceItem {
   cost?: number | null;
 }
 
-export type ActiveTab = 'hall' | 'bookings' | 'clients' | 'catalog' | 'policies' | 'shift' | 'console';
+export type ActiveTab =
+  | 'hall'
+  | 'bookings'
+  | 'clients'
+  | 'catalog'
+  | 'payments'
+  | 'policies'
+  | 'shift'
+  | 'console';
 
 export type HostCommandAction =
   | 'SHUTDOWN'
@@ -202,3 +210,88 @@ export interface HostRuleProfile {
   lastAppliedAt?: string;
 }
 
+export interface RemoteSessionStatus {
+  hostId: number;
+  width: number;
+  height: number;
+  updatedAt: number;
+  pendingCommands: number;
+}
+
+export interface RemoteFrameResponse {
+  active: boolean;
+  hostId: number;
+  frameDataUrl?: string;
+  width?: number;
+  height?: number;
+  updatedAt?: number;
+  pendingCommands?: number;
+}
+
+export type RemoteHotkey =
+  | 'ctrl_alt_del'
+  | 'task_mgr'
+  | 'alt_tab'
+  | 'esc'
+  | 'enter'
+  | 'win'
+  | 'backspace'
+  | 'tab'
+  | 'space'
+  | 'up'
+  | 'down'
+  | 'left'
+  | 'right';
+
+export type RemoteControlPayload =
+  | {hostId: number; type: 'mouse_move'; x: number; y: number}
+  | {hostId: number; type: 'mouse_click'; x: number; y: number; button: 'left' | 'right' | 'middle'}
+  | {hostId: number; type: 'mouse_dblclick'; x: number; y: number}
+  | {hostId: number; type: 'mouse_wheel'; delta: number}
+  | {hostId: number; type: 'hotkey'; key: RemoteHotkey}
+  | {hostId: number; type: 'text'; text: string};
+
+export interface SberConfigStatus {
+  acquiringConfigured: boolean;
+  merchantUrlConfigured: boolean;
+  merchantUrl?: string;
+}
+
+export interface SberOrderResponse {
+  mode: 'sber_api' | 'merchant_link';
+  orderId: string;
+  orderNumber: string;
+  amount: number;
+  formUrl: string;
+  qrPayload: string;
+}
+
+export interface SberOrderStatusResponse {
+  orderId: string;
+  orderStatus: number;
+  status: 'paid' | 'pending' | 'failed';
+  amountRub?: number;
+  description?: string;
+}
+
+export type SmartShellPaymentMethod = 'CARD' | 'CASH' | 'DEPOSIT' | 'BONUS' | 'CLOUD_PAYMENTS' | 'POST_PAY';
+export type SmartShellPaymentItemType = 'DEPOSIT' | 'GOOD' | 'SERVICE';
+
+export interface SbpTransactionResult {
+  id: string;
+  status?: string | null;
+  amount?: number | null;
+  sum?: number | null;
+  label?: string | null;
+  additional?: {
+    public_id?: string | null;
+    data?: string | null;
+  } | null;
+}
+
+export interface SmartShellPaymentResult {
+  id: number;
+  sum?: number | null;
+  payment_method?: string | null;
+  created_at?: string | null;
+}

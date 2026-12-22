@@ -8,7 +8,6 @@ interface ShiftOpsViewProps {
   onAddChecklistItem: (title: string, category: string) => void;
   onResetChecklist: () => void;
   hostNotes: HostNote[];
-  onAddHostNote: (hostId: number, hostLabel: string, note: string, severity: 'info' | 'warning' | 'urgent') => void;
   onDeleteHostNote: (index: number) => void;
 }
 
@@ -18,7 +17,6 @@ export const ShiftOpsView: React.FC<ShiftOpsViewProps> = ({
   onAddChecklistItem,
   onResetChecklist,
   hostNotes,
-  onAddHostNote,
   onDeleteHostNote,
 }) => {
   // Checklist quick add
@@ -33,12 +31,6 @@ export const ShiftOpsView: React.FC<ShiftOpsViewProps> = ({
   const [hoursCount, setHoursCount] = useState(3);
   const [ratePerHour, setRatePerHour] = useState(180);
   const [discountPct, setDiscountPct] = useState(10);
-
-  // Host note quick add
-  const [noteHostId, setNoteHostId] = useState('');
-  const [noteHostLabel, setNoteHostLabel] = useState('');
-  const [noteText, setNoteText] = useState('');
-  const [noteSeverity, setNoteSeverity] = useState<'info' | 'warning' | 'urgent'>('warning');
 
   const calcTotals = useMemo(() => {
     const gross = pcCount * hoursCount * ratePerHour;
@@ -78,17 +70,6 @@ export const ShiftOpsView: React.FC<ShiftOpsViewProps> = ({
       setManualReport(report);
       setCopyError('Не удалось скопировать отчёт. Выделите текст ниже и скопируйте вручную.');
     }
-  };
-
-  const handleAddNote = (e: React.FormEvent) => {
-    e.preventDefault();
-    const idNum = Number(noteHostId) || 0;
-    const label = noteHostLabel.trim() || (idNum ? `ПК #${idNum}` : 'Общий зал');
-    if (!noteText.trim()) return;
-    onAddHostNote(idNum, label, noteText.trim(), noteSeverity);
-    setNoteHostId('');
-    setNoteHostLabel('');
-    setNoteText('');
   };
 
   return (
@@ -292,42 +273,9 @@ export const ShiftOpsView: React.FC<ShiftOpsViewProps> = ({
             Заметки по станциям и инциденты
           </h3>
 
-          <form onSubmit={handleAddNote} className="space-y-3">
-            <div className="grid grid-cols-2 gap-2">
-              <input
-                type="text"
-                value={noteHostLabel}
-                onChange={(e) => setNoteHostLabel(e.target.value)}
-                placeholder="Станция (напр. VIP-3)"
-                className="h-9 px-3 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0B0F17] text-xs"
-              />
-              <select
-                value={noteSeverity}
-                onChange={(e) => setNoteSeverity(e.target.value as typeof noteSeverity)}
-                className="h-9 px-3 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0B0F17] text-xs"
-              >
-                <option value="info">Информация</option>
-                <option value="warning">Внимание</option>
-                <option value="urgent">Срочно</option>
-              </select>
-            </div>
-            <div className="flex gap-2">
-              <input
-                type="text"
-                required
-                value={noteText}
-                onChange={(e) => setNoteText(e.target.value)}
-                placeholder="Опишите проблему или заметку для сменщика..."
-                className="flex-1 h-9 px-3 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0B0F17] text-xs"
-              />
-              <button
-                type="submit"
-                className="h-9 px-3 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-medium whitespace-nowrap shrink-0"
-              >
-                Записать
-              </button>
-            </div>
-          </form>
+          <p className="text-xs text-slate-500 dark:text-slate-400">
+            Добавляйте заметки из карточки нужного ПК во вкладке «Зал и ПК» — они автоматически появятся здесь.
+          </p>
 
           {hostNotes.length === 0 ? (
             <p className="text-xs text-slate-500 dark:text-slate-400">
