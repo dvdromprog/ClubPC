@@ -4,12 +4,14 @@ import {
   AlertTriangle,
   ArrowRightLeft,
   CalendarPlus,
+  Clock,
   Cpu,
   Download,
   ExternalLink,
   HardDrive,
   LayoutGrid,
   Lock,
+  LockOpen,
   LogOut,
   Map as MapIcon,
   MessageSquare,
@@ -29,6 +31,7 @@ import {
   X,
 } from 'lucide-react';
 import {
+  addClientSessionMinutes,
   createClubBooking,
   fetchHostDetails,
   fetchHostEvents,
@@ -41,8 +44,8 @@ import {
   startHostSession,
   stopHostClientSession,
 } from '../lib/smartshellApi';
+import {sendRemoteControlCommand} from '../lib/remoteApi';
 import {RemoteScreenPanel} from './RemoteScreenPanel';
-import {downloadRemoteScreenAgentPs1, issueRemoteAgentToken} from '../lib/remoteApi';
 import type {
   AuthSession,
   HostCommandTemplate,
@@ -138,32 +141,6 @@ export const HallView: React.FC<HallViewProps> = ({
   const [telemetryAutoRefresh, setTelemetryAutoRefresh] = useState(true);
   const [lastTelemetrySync, setLastTelemetrySync] = useState('');
   const [telemetryError, setTelemetryError] = useState<string | null>(null);
-  const [agentHostIdToDownload, setAgentHostIdToDownload] = useState<string>('');
-  const [agentDownloadBusy, setAgentDownloadBusy] = useState(false);
-
-  const handleDownloadUnifiedAgent = useCallback(
-    async (host: HostOverview) => {
-      setAgentDownloadBusy(true);
-      setTelemetryError(null);
-      try {
-        const label = host.alias || `ПК #${host.position ?? host.id}`;
-        const issued = await issueRemoteAgentToken(session, host.id);
-        downloadRemoteScreenAgentPs1({
-          serverOrigin: window.location.origin,
-          hostId: host.id,
-          hostLabel: label,
-          agentToken: issued.token,
-        });
-      } catch (err) {
-        setTelemetryError(
-          err instanceof Error ? err.message : 'Не удалось сформировать единый агент ПК.'
-        );
-      } finally {
-        setAgentDownloadBusy(false);
-      }
-    },
-    [session]
-  );
 
   // Action drawer states
   const [drawerTab, setDrawerTab] = useState<'screen' | 'control' | 'session' | 'rules'>('screen');
@@ -310,10 +287,18 @@ export const HallView: React.FC<HallViewProps> = ({
       const aliasKey = host.alias ? `alias:${host.alias.trim().toLowerCase()}` : '';
       const local = localTelemetryMap[`id:${host.id}`] ?? (aliasKey ? localTelemetryMap[aliasKey] : undefined);
 
+      const cleanSpec = (val: string | null | undefined): string | null => {
+        if (!val) return null;
+        const s = String(val).trim();
+        if (!s || /^(unknown|n\/a|none|null|undefined|0|-|—)$/i.test(s)) return null;
+        return s;
+      };
+      const hw = local?.hardware ?? null;
       const cpuTemp = parseTempValue(host.counters?.cpu_temp) ?? parseTempValue(local?.cpuTemp);
       const gpuTemp = parseTempValue(local?.gpuTemp);
-      const gpuModel = local?.gpuName || host.info?.video || null;
+      const gpuModel = hw?.gpuName || local?.gpuName || cleanSpec(host.info?.video);
       const diskTemp = parseTempValue(host.counters?.disk_temp) ?? parseTempValue(local?.diskTemp);
+      const isLiveAgent = Boolean(local && local.updatedAt && Date.now() - local.updatedAt < 120_000);
 
       const diskMap = new Map<
         string,
@@ -372,7 +357,8 @@ export const HallView: React.FC<HallViewProps> = ({
         gpuModel,
         diskTemp,
         disks,
-        hasAgent: Boolean(local),
+        hardware: hw,
+        hasAgent: isLiveAgent,
       };
     },
     [localTelemetryMap]
@@ -383,14 +369,24 @@ export const HallView: React.FC<HallViewProps> = ({
       setDetailLoading(true);
       setDetailError(null);
       try {
-        const [detail, events] = await Promise.all([
+        const [detailRes, eventsRes] = await Promise.allSettled([
           fetchHostDetails(session.accessToken, session.endpointKey, hostId),
           fetchHostEvents(session.accessToken, session.endpointKey, hostId),
         ]);
-        if (detail) {
-          setHostDetail(detail);
+        if (detailRes.status === 'fulfilled' && detailRes.value) {
+          setHostDetail(detailRes.value);
         }
-        setHostEvents(events);
+        if (eventsRes.status === 'fulfilled') {
+          setHostEvents(eventsRes.value);
+        } else {
+          setHostEvents([]);
+        }
+        if (detailRes.status === 'rejected') {
+          const reason = detailRes.reason;
+          setDetailError(
+            reason instanceof Error ? reason.message : 'Не удалось обновить состояние станции.'
+          );
+        }
         void loadLocalTelemetryData();
         setLastDetailSync(
           new Date().toLocaleTimeString('ru-RU', {
@@ -576,25 +572,141 @@ export const HallView: React.FC<HallViewProps> = ({
 
   const handleHostPenalty = async (seconds: number) => {
     if (!selectedHost) return;
+    const label = selectedHost.alias || `ПК #${selectedHost.id}`;
     setActionLoading(true);
     setActionMessage(null);
     try {
-      await sendHostPenalty({
-        token: session.accessToken,
-        endpointKey: session.endpointKey,
-        hostId: selectedHost.id,
-        seconds,
-      });
-      setActionMessage({
-        type: 'ok',
-        text: `Штрафная блокировка на ${seconds} сек отправлена на ${selectedHost.alias || `ПК #${selectedHost.id}`}.`,
-      });
+      const [shellRes, agentRes] = await Promise.allSettled([
+        sendHostPenalty({
+          token: session.accessToken,
+          endpointKey: session.endpointKey,
+          hostId: selectedHost.id,
+          seconds,
+        }),
+        sendRemoteControlCommand(session, {
+          hostId: selectedHost.id,
+          type: 'block_input',
+          seconds,
+        }),
+      ]);
+      const shellOk = shellRes.status === 'fulfilled';
+      const agentOk = agentRes.status === 'fulfilled';
+      if (shellOk && agentOk) {
+        setActionMessage({
+          type: 'ok',
+          text: `Клавиатура, мышь и экран на ${label} заблокированы на ${seconds} сек.`,
+        });
+      } else if (agentOk) {
+        setActionMessage({
+          type: 'ok',
+          text: `Клавиатура и мышь на ${label} заблокированы на ${seconds} сек через агент ShellDeck.`,
+        });
+      } else if (shellOk) {
+        setActionMessage({
+          type: 'ok',
+          text: `Штраф SmartShell отправлен на ${label}, но для полной блокировки клавиатуры и мыши запустите единый агент на этом ПК.`,
+        });
+      } else {
+        const errText =
+          shellRes.status === 'rejected' && shellRes.reason instanceof Error
+            ? shellRes.reason.message
+            : 'Не удалось заблокировать станцию.';
+        throw new Error(errText);
+      }
       onRefresh();
       void loadSelectedHostLive(selectedHost.id);
     } catch (err) {
       setActionMessage({
         type: 'err',
         text: err instanceof Error ? err.message : 'Не удалось заблокировать станцию.',
+      });
+    } finally {
+      setActionLoading(false);
+    }
+  };
+
+  const handleUnlockInput = async () => {
+    if (!selectedHost) return;
+    const label = selectedHost.alias || `ПК #${selectedHost.id}`;
+    setActionLoading(true);
+    setActionMessage(null);
+    try {
+      await sendRemoteControlCommand(session, {
+        hostId: selectedHost.id,
+        type: 'block_input',
+        seconds: 0,
+      });
+      setActionMessage({
+        type: 'ok',
+        text: `Клавиатура и мышь на ${label} разблокированы.`,
+      });
+    } catch (err) {
+      setActionMessage({
+        type: 'err',
+        text:
+          err instanceof Error
+            ? err.message
+            : 'Не удалось разблокировать ввод — проверьте подключение агента.',
+      });
+    } finally {
+      setActionLoading(false);
+    }
+  };
+
+  const handleMonitorOff = async (seconds: number) => {
+    if (!selectedHost) return;
+    const label = selectedHost.alias || `ПК #${selectedHost.id}`;
+    setActionLoading(true);
+    setActionMessage(null);
+    try {
+      await sendRemoteControlCommand(session, {
+        hostId: selectedHost.id,
+        type: 'monitor_off',
+        seconds,
+      });
+      setActionMessage({
+        type: 'ok',
+        text: `Монитор на ${label} отключён на ${seconds} сек (включится автоматически).`,
+      });
+    } catch (err) {
+      setActionMessage({
+        type: 'err',
+        text:
+          err instanceof Error
+            ? err.message
+            : 'Агент не подключён на этом ПК — не удалось отключить монитор.',
+      });
+    } finally {
+      setActionLoading(false);
+    }
+  };
+
+  const handleAddSessionMinutes = async (minutes: number) => {
+    if (!selectedHost) return;
+    const sessionObj = (hostDetail?.id === selectedHost.id ? hostDetail : selectedHost)
+      .client_sessions?.[0];
+    setActionLoading(true);
+    setActionMessage(null);
+    try {
+      await addClientSessionMinutes({
+        token: session.accessToken,
+        endpointKey: session.endpointKey,
+        hostId: selectedHost.id,
+        sessionId: sessionObj?.id,
+        userId: selectedHost.user?.id,
+        minutes,
+        currentDurationSec: sessionObj?.duration,
+      });
+      setActionMessage({
+        type: 'ok',
+        text: `Добавлено +${minutes} мин к сессии на ${selectedHost.alias || `ПК #${selectedHost.id}`}.`,
+      });
+      onRefresh();
+      void loadSelectedHostLive(selectedHost.id);
+    } catch (err) {
+      setActionMessage({
+        type: 'err',
+        text: err instanceof Error ? err.message : `Не удалось добавить ${minutes} мин.`,
       });
     } finally {
       setActionLoading(false);
@@ -748,40 +860,7 @@ export const HallView: React.FC<HallViewProps> = ({
     }
   };
 
-  const handleDownloadSingleHostPolicyPs1 = (host: HostOverview) => {
-    const profile = getHostRule(host.id);
-    const alias = host.alias || `PC-${host.id}`;
-    const origin = typeof window !== 'undefined' ? window.location.origin : 'https://localhost:3000';
-    const script = `# Политика правил для станции ${alias}
-$ErrorActionPreference = "Stop"
-if ($env:COMPUTERNAME.ToLower() -ne ${JSON.stringify(alias.toLowerCase())}) {
-  Write-Host "Скрипт предназначен для ${alias}."
-  exit 0
-}
-${profile.blockDownloads ? `foreach ($p in @("HKLM:\\SOFTWARE\\Policies\\Google\\Chrome","HKLM:\\SOFTWARE\\Policies\\Microsoft\\Edge","HKLM:\\SOFTWARE\\Policies\\YandexBrowser")) {
-  New-Item -Path $p -Force | Out-Null
-  Set-ItemProperty -Path $p -Name "DownloadRestrictions" -Value ${profile.rulesEnabled ? 3 : 0} -Type DWord
-}` : ''}
-${profile.blockInstallers ? `New-Item -Path "HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\Installer" -Force | Out-Null
-Set-ItemProperty -Path "HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\Installer" -Name "DisableMSI" -Value ${profile.rulesEnabled ? 2 : 0} -Type DWord` : ''}
-${profile.autoAllowMic ? `New-Item -Path "HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\CapabilityAccessManager\\ConsentStore\\microphone" -Force | Out-Null
-Set-ItemProperty -Path "HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\CapabilityAccessManager\\ConsentStore\\microphone" -Name "Value" -Value "Allow" -Type String
-foreach ($mp in @("HKLM:\\SOFTWARE\\Policies\\Google\\Chrome\\AudioCaptureAllowedUrls","HKLM:\\SOFTWARE\\Policies\\Microsoft\\Edge\\AudioCaptureAllowedUrls","HKLM:\\SOFTWARE\\Policies\\YandexBrowser\\AudioCaptureAllowedUrls")) {
-  New-Item -Path $mp -Force | Out-Null
-  Set-ItemProperty -Path $mp -Name "1" -Value ${JSON.stringify(origin)} -Type String
-}` : ''}
-Write-Host "Правила для ${alias} обновлены."
-`;
-    const blob = new Blob([script], {type: 'text/plain;charset=utf-8'});
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `rules_${alias.replace(/[^a-zA-Z0-9_-]+/g, '_')}.ps1`;
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    URL.revokeObjectURL(url);
-  };
+
 
   const handleToggleServiceMode = async () => {
     if (!selectedHost) return;
@@ -818,7 +897,14 @@ Write-Host "Правила для ${alias} обновлены."
   };
 
   const handleBulkCommand = async (
-    action: 'ALLOW_ADMIN_MODE' | 'DISABLE_SHELL' | 'REBOOT' | 'SHUTDOWN' | 'WAKE' | 'PENALTY_5S',
+    action:
+      | 'ALLOW_ADMIN_MODE'
+      | 'DISABLE_SHELL'
+      | 'REBOOT'
+      | 'SHUTDOWN'
+      | 'WAKE'
+      | 'PENALTY_5S'
+      | 'MONITOR_OFF_5S',
     label: string
   ) => {
     if (bulkSelectedIds.length === 0) return;
@@ -826,13 +912,42 @@ Write-Host "Правила для ${alias} обновлены."
     setBulkFeedback(null);
     try {
       if (action === 'PENALTY_5S') {
+        let lockedAny = 0;
         for (const id of bulkSelectedIds) {
-          await sendHostPenalty({
-            token: session.accessToken,
-            endpointKey: session.endpointKey,
-            hostId: id,
-            seconds: 5,
-          });
+          const [shellRes, agentRes] = await Promise.allSettled([
+            sendHostPenalty({
+              token: session.accessToken,
+              endpointKey: session.endpointKey,
+              hostId: id,
+              seconds: 5,
+            }),
+            sendRemoteControlCommand(session, {
+              hostId: id,
+              type: 'block_input',
+              seconds: 5,
+            }),
+          ]);
+          if (shellRes.status === 'fulfilled' || agentRes.status === 'fulfilled') lockedAny += 1;
+        }
+        if (lockedAny === 0) {
+          throw new Error('Не удалось заблокировать ни одну из выбранных станций.');
+        }
+      } else if (action === 'MONITOR_OFF_5S') {
+        let okCount = 0;
+        for (const id of bulkSelectedIds) {
+          try {
+            await sendRemoteControlCommand(session, {
+              hostId: id,
+              type: 'monitor_off',
+              seconds: 5,
+            });
+            okCount += 1;
+          } catch {
+            // Skip hosts without active agent
+          }
+        }
+        if (okCount === 0) {
+          throw new Error('Ни на одном из выбранных ПК не подключён агент ShellDeck.');
         }
       } else if (action === 'WAKE') {
         await sendWakeHosts({
@@ -1081,10 +1196,18 @@ Write-Host "Правила для ${alias} обновлены."
               <button
                 type="button"
                 disabled={bulkLoading || bulkSelectedIds.length === 0}
-                onClick={() => void handleBulkCommand('PENALTY_5S', 'Блокировка 5 сек')}
+                onClick={() => void handleBulkCommand('PENALTY_5S', 'Блокировка устройств 5 сек')}
                 className="px-3 py-1.5 rounded-lg border border-amber-300 dark:border-amber-800 text-amber-700 dark:text-amber-300 hover:bg-amber-50 dark:hover:bg-amber-950/30 disabled:opacity-50 text-xs font-medium whitespace-nowrap"
               >
                 Блок 5 сек
+              </button>
+              <button
+                type="button"
+                disabled={bulkLoading || bulkSelectedIds.length === 0}
+                onClick={() => void handleBulkCommand('MONITOR_OFF_5S', 'Отключение монитора 5 сек')}
+                className="px-3 py-1.5 rounded-lg border border-amber-300 dark:border-amber-800 text-amber-700 dark:text-amber-300 hover:bg-amber-50 dark:hover:bg-amber-950/30 disabled:opacity-50 text-xs font-medium whitespace-nowrap"
+              >
+                Монитор 5 сек
               </button>
               <button
                 type="button"
@@ -1217,35 +1340,6 @@ Write-Host "Правила для ${alias} обновлены."
                 <RefreshCw className="w-3.5 h-3.5" />
                 <span>Обновить</span>
               </button>
-              {hosts.length > 0 && (
-                <div className="flex items-center gap-1.5">
-                  <select
-                    value={agentHostIdToDownload || String(hosts[0]?.id ?? '')}
-                    onChange={(e) => setAgentHostIdToDownload(e.target.value)}
-                    aria-label="Выберите ПК для скачивания агента"
-                    className="h-8 px-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0B0F17] text-xs"
-                  >
-                    {hosts.map((h) => (
-                      <option key={h.id} value={String(h.id)}>
-                        {h.alias || `ПК #${h.position ?? h.id}`}
-                      </option>
-                    ))}
-                  </select>
-                  <button
-                    type="button"
-                    disabled={agentDownloadBusy}
-                    onClick={() => {
-                      const targetId = Number(agentHostIdToDownload || hosts[0]?.id);
-                      const targetHost = hosts.find((h) => h.id === targetId);
-                      if (targetHost) void handleDownloadUnifiedAgent(targetHost);
-                    }}
-                    className="h-8 px-3 rounded-lg bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap"
-                  >
-                    <Download className="w-3.5 h-3.5" />
-                    <span>{agentDownloadBusy ? 'Генерация...' : 'Единый агент (.ps1)'}</span>
-                  </button>
-                </div>
-              )}
             </div>
           </div>
 
@@ -1679,15 +1773,9 @@ Write-Host "Правила для ${alias} обновлены."
                             <span>Загрузка всех дисков</span>
                           </span>
                           {!drawerHw.hasAgent && (
-                            <button
-                              type="button"
-                              disabled={agentDownloadBusy}
-                              onClick={() => void handleDownloadUnifiedAgent(liveHost)}
-                              className="text-[11px] text-blue-600 dark:text-blue-400 hover:underline inline-flex items-center gap-1 whitespace-nowrap disabled:opacity-50"
-                            >
-                              <Download className="w-3 h-3" />
-                              <span>{agentDownloadBusy ? 'Генерация...' : 'Единый агент (.ps1)'}</span>
-                            </button>
+                            <span className="text-[11px] text-slate-400 dark:text-slate-500 whitespace-nowrap">
+                              Установите через кнопку «Скачать агент» вверху
+                            </span>
                           )}
                         </div>
                         {drawerHw.disks.length > 0 ? (
@@ -1809,26 +1897,126 @@ Write-Host "Правила для ${alias} обновлены."
                       )}
                     </div>
 
-                    {/* Hardware Specs */}
-                    {liveHost.info && (
-                      <div className="p-4 rounded-xl border border-slate-200 dark:border-slate-800 space-y-2 text-xs">
-                        <div className="flex items-center gap-1.5 font-semibold text-slate-900 dark:text-white">
-                          <Cpu className="w-3.5 h-3.5 text-slate-400" />
-                          <span>Конфигурация ПК</span>
-                        </div>
-                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 text-[11px] text-slate-600 dark:text-slate-300">
-                          <div>CPU: {liveHost.info.processor || '—'}</div>
-                          <div>GPU: {liveHost.info.video || '—'}</div>
-                          <div>RAM: {liveHost.info.ram || '—'}</div>
-                          <div className="flex items-center gap-1">
-                            <HardDrive className="w-3 h-3 shrink-0" />
-                            <span className="truncate">{liveHost.info.disc || '—'}</span>
+                    {/* Hardware Specs (real agent-verified components prioritized over SmartShell strings) */}
+                    {(() => {
+                      const mergedHw = getMergedHardwareMetrics(liveHost);
+                      const verified = mergedHw.hardware;
+                      const cleanInfo = (val?: string | null) => {
+                        if (!val) return null;
+                        const s = val.trim();
+                        if (!s || /^(unknown|n\/a|none|null|undefined|0|-|—)$/i.test(s)) return null;
+                        return s;
+                      };
+                      const cpuLabel = verified?.cpuName
+                        ? `${verified.cpuName}${
+                            verified.cpuCores
+                              ? ` (${verified.cpuCores} ядер${
+                                  verified.cpuThreads ? ` / ${verified.cpuThreads} потоков` : ''
+                                })`
+                              : ''
+                          }`
+                        : cleanInfo(liveHost.info?.processor);
+                      const gpuLabel = verified?.gpuName
+                        ? `${verified.gpuName}${verified.gpuVramGb ? ` · ${verified.gpuVramGb} ГБ` : ''}`
+                        : mergedHw.gpuModel || cleanInfo(liveHost.info?.video);
+                      const ramLabel = verified?.ramTotalGb
+                        ? `${verified.ramTotalGb} ГБ${verified.ramDetail ? ` (${verified.ramDetail})` : ''}`
+                        : cleanInfo(liveHost.info?.ram);
+                      const storageItems =
+                        verified?.storage && verified.storage.length > 0
+                          ? verified.storage
+                          : cleanInfo(liveHost.info?.disc)
+                            ? [cleanInfo(liveHost.info?.disc)!]
+                            : [];
+                      const verifiedDate = verified?.verifiedAt
+                        ? new Date(verified.verifiedAt).toLocaleString('ru-RU', {
+                            day: '2-digit',
+                            month: '2-digit',
+                            hour: '2-digit',
+                            minute: '2-digit',
+                          })
+                        : null;
+
+                      return (
+                        <div className="p-4 rounded-xl border border-slate-200 dark:border-slate-800 space-y-2.5 text-xs">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex items-center gap-1.5 font-semibold text-slate-900 dark:text-white">
+                              <Cpu className="w-3.5 h-3.5 text-blue-500" />
+                              <span>Конфигурация ПК</span>
+                            </div>
+                            <span
+                              className={`text-[11px] font-mono ${
+                                verified
+                                  ? 'text-emerald-600 dark:text-emerald-400'
+                                  : 'text-slate-400 dark:text-slate-500'
+                              }`}
+                            >
+                              {verified
+                                ? `Проверено агентом${verifiedDate ? ` · ${verifiedDate}` : ''}`
+                                : 'Данные SmartShell (для точных — нужен агент)'}
+                            </span>
                           </div>
-                          <div>Версия Shell: {liveHost.info.shell_version || '—'}</div>
-                          <div>DNS: {liveHost.dns_name || '—'}</div>
+
+                          <div className="space-y-1.5 text-[11px]">
+                            <div className="flex justify-between gap-3 py-1 border-b border-slate-100 dark:border-slate-800/70">
+                              <span className="text-slate-500 dark:text-slate-400 shrink-0">Процессор (CPU)</span>
+                              <span className="text-slate-900 dark:text-slate-100 font-medium text-right break-words">
+                                {cpuLabel || '—'}
+                              </span>
+                            </div>
+                            <div className="flex justify-between gap-3 py-1 border-b border-slate-100 dark:border-slate-800/70">
+                              <span className="text-slate-500 dark:text-slate-400 shrink-0">Видеокарта (GPU)</span>
+                              <span className="text-slate-900 dark:text-slate-100 font-medium text-right break-words">
+                                {gpuLabel || '—'}
+                              </span>
+                            </div>
+                            <div className="flex justify-between gap-3 py-1 border-b border-slate-100 dark:border-slate-800/70">
+                              <span className="text-slate-500 dark:text-slate-400 shrink-0">Оперативная память</span>
+                              <span className="text-slate-900 dark:text-slate-100 font-medium text-right break-words">
+                                {ramLabel || '—'}
+                              </span>
+                            </div>
+                            {verified?.motherboard && (
+                              <div className="flex justify-between gap-3 py-1 border-b border-slate-100 dark:border-slate-800/70">
+                                <span className="text-slate-500 dark:text-slate-400 shrink-0">Материнская плата</span>
+                                <span className="text-slate-900 dark:text-slate-100 font-medium text-right break-words">
+                                  {verified.motherboard}
+                                </span>
+                              </div>
+                            )}
+                            <div className="flex justify-between gap-3 py-1 border-b border-slate-100 dark:border-slate-800/70">
+                              <span className="text-slate-500 dark:text-slate-400 shrink-0 flex items-center gap-1">
+                                <HardDrive className="w-3 h-3 shrink-0" />
+                                <span>Накопители</span>
+                              </span>
+                              <div className="text-slate-900 dark:text-slate-100 font-medium text-right space-y-0.5">
+                                {storageItems.length > 0 ? (
+                                  storageItems.map((diskLine, idx) => (
+                                    <div key={idx} className="break-words">{diskLine}</div>
+                                  ))
+                                ) : (
+                                  <span>—</span>
+                                )}
+                              </div>
+                            </div>
+                            {(verified?.osName || verified?.resolution) && (
+                              <div className="flex justify-between gap-3 py-1 border-b border-slate-100 dark:border-slate-800/70">
+                                <span className="text-slate-500 dark:text-slate-400 shrink-0">ОС / Экран</span>
+                                <span className="text-slate-900 dark:text-slate-100 text-right break-words">
+                                  {[verified?.osName, verified?.resolution].filter(Boolean).join(' · ')}
+                                </span>
+                              </div>
+                            )}
+                            <div className="grid grid-cols-2 gap-2 pt-1 text-slate-500 dark:text-slate-400">
+                              <div>Shell: {cleanInfo(liveHost.info?.shell_version) || '—'}</div>
+                              <div className="text-right font-mono truncate">
+                                {liveHost.dns_name || liveHost.ip_addr || '—'}
+                              </div>
+                            </div>
+                          </div>
                         </div>
-                      </div>
-                    )}
+                      );
+                    })()}
 
                     {/* Per-Host Live Events */}
                     <div className="p-4 rounded-xl border border-slate-200 dark:border-slate-800 space-y-2">
@@ -1841,8 +2029,11 @@ Write-Host "Правила для ${alias} обновлены."
                         </div>
                       ) : (
                         <div className="divide-y divide-slate-100 dark:divide-slate-800 max-h-48 overflow-y-auto text-xs">
-                          {hostEvents.map((ev) => (
-                            <div key={ev.id} className="py-2 flex items-start justify-between gap-3">
+                          {hostEvents.map((ev, idx) => (
+                            <div
+                              key={`${ev.id ?? ev.timestamp ?? ev.type ?? 'ev'}-${idx}`}
+                              className="py-2 flex items-start justify-between gap-3"
+                            >
                               <div className="min-w-0">
                                 <div className="text-slate-800 dark:text-slate-200">
                                   {ev.description || ev.type || 'Событие'}
@@ -1854,7 +2045,7 @@ Write-Host "Правила для ${alias} обновлены."
                                 )}
                               </div>
                               <div className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400 shrink-0">
-                                {ev.created_at || ''}
+                                {ev.timestamp || ev.created_at || ''}
                               </div>
                             </div>
                           ))}
@@ -2014,6 +2205,24 @@ Write-Host "Правила для ${alias} обновлены."
                         <button
                           type="button"
                           disabled={actionLoading}
+                          onClick={() => void handleUnlockInput()}
+                          className="h-8 px-2.5 rounded-lg border border-emerald-300 dark:border-emerald-800 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-50 dark:hover:bg-emerald-950/30 text-xs font-medium inline-flex items-center gap-1 whitespace-nowrap"
+                        >
+                          <LockOpen className="w-3 h-3" />
+                          <span>Разблок. ввод</span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={actionLoading}
+                          onClick={() => void handleMonitorOff(5)}
+                          className="h-8 px-2.5 rounded-lg border border-amber-300 dark:border-amber-800 text-amber-700 dark:text-amber-300 hover:bg-amber-50 dark:hover:bg-amber-950/30 text-xs font-medium inline-flex items-center gap-1 whitespace-nowrap"
+                        >
+                          <MonitorOff className="w-3 h-3" />
+                          <span>Монитор 5 сек</span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={actionLoading}
                           onClick={() =>
                             void handleHostRemoteCommand('SEND_LOGS', 'Запрошена отправка логов SmartShell')
                           }
@@ -2145,6 +2354,15 @@ Write-Host "Правила для ${alias} обновлены."
                           </div>
 
                           <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-slate-100 dark:border-slate-800">
+                            <button
+                              type="button"
+                              disabled={actionLoading}
+                              onClick={() => void handleAddSessionMinutes(5)}
+                              className="h-8 px-3 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap"
+                            >
+                              <Clock className="w-3 h-3" />
+                              <span>+5 минут</span>
+                            </button>
                             {activeSession.id && (
                               <button
                                 type="button"
@@ -2356,14 +2574,6 @@ Write-Host "Правила для ${alias} обновлены."
                           className="h-9 px-3 rounded-lg bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white text-xs font-medium whitespace-nowrap"
                         >
                           {actionLoading ? 'Отправка...' : 'Уведомить о профиле'}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => handleDownloadSingleHostPolicyPs1(liveHost)}
-                          className="h-9 px-3 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap"
-                        >
-                          <Download className="w-3.5 h-3.5" />
-                          <span>Скачать .ps1</span>
                         </button>
                         {onOpenPermissionsLauncher && (
                           <button

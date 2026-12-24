@@ -52,6 +52,14 @@ New-NetFirewallRule -DisplayName "ShellDeck Docker LAN" -Direction Inbound -Acti
 
 После этого запускайте `docker compose up -d` и открывайте `http://<IP-компьютера-с-Docker>:3000` с другого устройства. Правило не открывает порт для адресов вне локальной подсети.
 
+### Автоматическое обновление образа Docker на GitHub (GHCR)
+При каждом пуше в ветку `main` (или создании тега `v*`) GitHub Actions автоматически собирает и публикует обновлённый образ в `ghcr.io/<ваш-логин>/<репозиторий>:latest` (дополнительные секреты не нужны — используется встроенный `GITHUB_TOKEN` с правом `packages: write`).
+
+Чтобы обновить контейнер на сервере из опубликованного образа, раскомментируйте строку `image:` в `docker-compose.yml` и выполните:
+```bash
+docker compose pull && docker compose up -d
+```
+
 ---
 
 ## Запуск в браузере в облаке в 1 клик (GitHub → Render)

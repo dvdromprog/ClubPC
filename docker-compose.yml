@@ -1,10 +1,27 @@
 services:
   shelldeck:
+    # Чтобы запускать готовый образ из GitHub (GHCR) вместо локальной сборки,
+    # раскомментируйте строку ниже и укажите ваш <owner>/<repo> в нижнем регистре:
+    # image: ghcr.io/<owner>/<repo>:latest
     build: .
     container_name: shelldeck
     restart: unless-stopped
     ports:
       - "3000:3000"
+    volumes:
+      - ./data:/app/data
     environment:
       - NODE_ENV=production
       - PORT=3000
+      # Опционально: параметры Сбер QR эквайринга (задайте через .env или здесь)
+      # - SBER_ACQUIRING_URL=
+      # - SBER_USERNAME=
+      # - SBER_PASSWORD=
+      # - SBER_TOKEN=
+      # - SBER_QR_MERCHANT_URL=
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3000/api/health"]
+      interval: 30s
+      timeout: 5s
+      start_period: 15s
+      retries: 3

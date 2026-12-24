@@ -58,6 +58,21 @@ interface TelemetryDiskEntry {
   totalGb?: number;
 }
 
+interface HardwareSpecs {
+  cpuName?: string;
+  cpuCores?: number;
+  cpuThreads?: number;
+  gpuName?: string;
+  gpuVramGb?: number;
+  ramTotalGb?: number;
+  ramDetail?: string;
+  motherboard?: string;
+  storage?: string[];
+  osName?: string;
+  resolution?: string;
+  verifiedAt?: number;
+}
+
 interface TelemetryReportEntry {
   key: string;
   hostId?: number;
@@ -67,6 +82,7 @@ interface TelemetryReportEntry {
   gpuName?: string;
   diskTemp?: number;
   disks: TelemetryDiskEntry[];
+  hardware?: HardwareSpecs;
   updatedAt: number;
 }
 
@@ -117,7 +133,9 @@ type RemoteControlCommand =
   | {id: string; type: 'mouse_dblclick'; x: number; y: number; ts: number}
   | {id: string; type: 'mouse_wheel'; delta: number; ts: number}
   | {id: string; type: 'hotkey'; key: RemoteHotkey; ts: number}
-  | {id: string; type: 'text'; text: string; ts: number};
+  | {id: string; type: 'text'; text: string; ts: number}
+  | {id: string; type: 'block_input'; seconds: number; ts: number}
+  | {id: string; type: 'monitor_off'; seconds: number; ts: number};
 
 interface RemoteSessionEntry {
   hostId: number;
@@ -129,22 +147,52 @@ interface RemoteSessionEntry {
 }
 
 const remoteAgentTokens = new Map<string, RemoteAgentToken>();
+const remoteUninstallHashes = new Set<string>();
 const remoteSessions = new Map<number, RemoteSessionEntry>();
+const remoteModerationLastEventAt = new Map<number, number>();
 const REMOTE_TOKENS_FILE = path.resolve(__dirname, 'data', 'remote-agents.json');
+const MAX_UNINSTALL_HASHES = 5000;
+
+function recordUninstallHash(hash: string) {
+  if (!/^[a-f0-9]{64}$/.test(hash)) return;
+  if (remoteUninstallHashes.has(hash)) {
+    remoteUninstallHashes.delete(hash);
+  }
+  while (remoteUninstallHashes.size >= MAX_UNINSTALL_HASHES) {
+    const oldest = remoteUninstallHashes.values().next().value;
+    if (!oldest) break;
+    remoteUninstallHashes.delete(oldest);
+  }
+  remoteUninstallHashes.add(hash);
+}
 
 function loadRemoteAgentTokens() {
   try {
     if (!fs.existsSync(REMOTE_TOKENS_FILE)) return;
     const raw = fs.readFileSync(REMOTE_TOKENS_FILE, 'utf8');
-    const parsed = JSON.parse(raw) as Array<{
-      hash?: unknown;
-      hostId?: unknown;
-      expiresAt?: unknown;
-      persistent?: unknown;
-    }>;
-    if (!Array.isArray(parsed)) return;
+    const parsed = JSON.parse(raw) as
+      | Array<{
+          hash?: unknown;
+          hostId?: unknown;
+          expiresAt?: unknown;
+          persistent?: unknown;
+        }>
+      | {
+          tokens?: Array<{
+            hash?: unknown;
+            hostId?: unknown;
+            expiresAt?: unknown;
+            persistent?: unknown;
+          }>;
+          uninstallHashes?: unknown[];
+        };
+    const tokenList = Array.isArray(parsed)
+      ? parsed
+      : Array.isArray(parsed?.tokens)
+        ? parsed.tokens
+        : [];
     const now = Date.now();
-    for (const item of parsed) {
+    for (const item of tokenList) {
       if (
         typeof item?.hash === 'string' &&
         /^[a-f0-9]{64}$/.test(item.hash) &&
@@ -161,6 +209,11 @@ function loadRemoteAgentTokens() {
         });
       }
     }
+    if (!Array.isArray(parsed) && Array.isArray(parsed?.uninstallHashes)) {
+      for (const h of parsed.uninstallHashes) {
+        if (typeof h === 'string') recordUninstallHash(h);
+      }
+    }
   } catch {
     // Ignore unreadable token cache on startup
   }
@@ -172,7 +225,7 @@ function saveRemoteAgentTokens() {
     if (!fs.existsSync(dir)) {
       fs.mkdirSync(dir, {recursive: true, mode: 0o700});
     }
-    const items = Array.from(remoteAgentTokens.entries())
+    const tokens = Array.from(remoteAgentTokens.entries())
       .filter(([, entry]) => entry.persistent || entry.expiresAt === null)
       .map(([hash, entry]) => ({
         hash,
@@ -180,8 +233,9 @@ function saveRemoteAgentTokens() {
         expiresAt: entry.expiresAt,
         persistent: true,
       }));
+    const uninstallHashes = Array.from(remoteUninstallHashes.values());
     const tmp = `${REMOTE_TOKENS_FILE}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(items, null, 2), {encoding: 'utf8', mode: 0o600});
+    fs.writeFileSync(tmp, JSON.stringify({tokens, uninstallHashes}, null, 2), {encoding: 'utf8', mode: 0o600});
     fs.renameSync(tmp, REMOTE_TOKENS_FILE);
   } catch {
     // Keep serving in-memory tokens even if filesystem is read-only
@@ -189,6 +243,56 @@ function saveRemoteAgentTokens() {
 }
 
 loadRemoteAgentTokens();
+
+const HARDWARE_SPECS_FILE = path.resolve(__dirname, 'data', 'hardware-specs.json');
+const hardwareSpecsStore = new Map<string, {hostId?: number; hostAlias?: string; hardware: HardwareSpecs}>();
+
+function loadHardwareSpecs() {
+  try {
+    if (!fs.existsSync(HARDWARE_SPECS_FILE)) return;
+    const raw = fs.readFileSync(HARDWARE_SPECS_FILE, 'utf8');
+    const parsed = JSON.parse(raw) as Array<{
+      key?: unknown;
+      hostId?: unknown;
+      hostAlias?: unknown;
+      hardware?: HardwareSpecs;
+    }>;
+    if (!Array.isArray(parsed)) return;
+    for (const item of parsed) {
+      if (typeof item?.key === 'string' && item.hardware && typeof item.hardware === 'object') {
+        hardwareSpecsStore.set(item.key, {
+          hostId: Number.isInteger(Number(item.hostId)) && Number(item.hostId) > 0 ? Number(item.hostId) : undefined,
+          hostAlias: typeof item.hostAlias === 'string' ? item.hostAlias : undefined,
+          hardware: item.hardware,
+        });
+      }
+    }
+  } catch {
+    // Ignore unreadable hardware specs cache
+  }
+}
+
+function saveHardwareSpecs() {
+  try {
+    const dir = path.dirname(HARDWARE_SPECS_FILE);
+    if (!fs.existsSync(dir)) {
+      fs.mkdirSync(dir, {recursive: true, mode: 0o700});
+    }
+    const items = Array.from(hardwareSpecsStore.entries()).map(([key, val]) => ({
+      key,
+      hostId: val.hostId,
+      hostAlias: val.hostAlias,
+      hardware: val.hardware,
+    }));
+    const tmp = `${HARDWARE_SPECS_FILE}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(items, null, 2), {encoding: 'utf8', mode: 0o600});
+    fs.renameSync(tmp, HARDWARE_SPECS_FILE);
+  } catch {
+    // Keep serving in-memory specs if filesystem is read-only
+  }
+}
+
+loadHardwareSpecs();
 
 const REMOTE_HOTKEYS = new Set<RemoteHotkey>([
   'ctrl_alt_del',
@@ -234,6 +338,13 @@ function getValidatedRemoteAgent(req: express.Request): {hash: string; agent: Re
   const agent = remoteAgentTokens.get(hash);
   if (!agent) return null;
   return {hash, agent};
+}
+
+function isRemoteAgentRevokedForUninstall(req: express.Request): boolean {
+  const token = bearerTokenFromHeader(req.headers.authorization);
+  if (!token || token.length < 32) return false;
+  const hash = crypto.createHash('sha256').update(token).digest('hex');
+  return remoteUninstallHashes.has(hash);
 }
 
 function isSafeHttpsExternalUrl(raw: string): string | null {
@@ -872,6 +983,9 @@ async function createServer() {
     if (agentAuth) {
       agentAuth.agent.lastSeenAt = Date.now();
       forcedHostId = agentAuth.agent.hostId;
+    } else if (isRemoteAgentRevokedForUninstall(req)) {
+      res.status(410).json({uninstall: true, error: 'Агент отменён и удалён администратором.'});
+      return;
     } else {
       const authHeader = req.headers.authorization;
       if (!authHeader || !authHeader.startsWith('Bearer ')) {
@@ -932,8 +1046,56 @@ async function createServer() {
       disks.push({letter: rawLetter, usedPct, ioPct, usedGb, totalGb});
     }
 
-    const gpuNameRaw = typeof body.gpuName === 'string' ? body.gpuName.trim().slice(0, 96) : '';
-    const gpuName = /^[a-zA-Z0-9 ._+()/-]+$/.test(gpuNameRaw) ? gpuNameRaw : undefined;
+    const cleanHwText = (val: unknown, maxLen = 128): string | undefined => {
+      if (typeof val !== 'string') return undefined;
+      const trimmed = val.replace(/[\u0000-\u001f\u007f]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, maxLen);
+      return trimmed.length > 0 ? trimmed : undefined;
+    };
+    const clampPosInt = (val: unknown, max: number): number | undefined => {
+      const n = Number(val);
+      if (!Number.isFinite(n) || n <= 0 || n > max) return undefined;
+      return Math.round(n);
+    };
+    const clampPosFloat = (val: unknown, max: number): number | undefined => {
+      const n = Number(val);
+      if (!Number.isFinite(n) || n <= 0 || n > max) return undefined;
+      return Math.round(n * 10) / 10;
+    };
+
+    const gpuNameRaw = cleanHwText(body.gpuName, 96) ?? '';
+    const gpuName = gpuNameRaw.length > 0 ? gpuNameRaw : undefined;
+
+    let hardware: HardwareSpecs | undefined;
+    if (body.hardware && typeof body.hardware === 'object') {
+      const hw = body.hardware as Record<string, unknown>;
+      const storageRaw = Array.isArray(hw.storage) ? hw.storage.slice(0, 12) : [];
+      const storage = storageRaw
+        .map((s) => cleanHwText(s, 140))
+        .filter((s): s is string => Boolean(s));
+      const parsedHw: HardwareSpecs = {
+        cpuName: cleanHwText(hw.cpuName, 128),
+        cpuCores: clampPosInt(hw.cpuCores, 512),
+        cpuThreads: clampPosInt(hw.cpuThreads, 1024),
+        gpuName: cleanHwText(hw.gpuName, 128) ?? gpuName,
+        gpuVramGb: clampPosFloat(hw.gpuVramGb, 512),
+        ramTotalGb: clampPosFloat(hw.ramTotalGb, 4096),
+        ramDetail: cleanHwText(hw.ramDetail, 128),
+        motherboard: cleanHwText(hw.motherboard, 128),
+        storage: storage.length > 0 ? storage : undefined,
+        osName: cleanHwText(hw.osName, 128),
+        resolution: cleanHwText(hw.resolution, 64),
+        verifiedAt: Date.now(),
+      };
+      if (
+        parsedHw.cpuName ||
+        parsedHw.gpuName ||
+        parsedHw.ramTotalGb ||
+        parsedHw.motherboard ||
+        parsedHw.storage
+      ) {
+        hardware = parsedHw;
+      }
+    }
 
     pruneTelemetryStore();
     while (telemetryStore.size >= 500) {
@@ -943,15 +1105,26 @@ async function createServer() {
     }
 
     const key = hostId ? `id:${hostId}` : `alias:${hostAlias!.toLowerCase()}`;
+    if (hardware) {
+      while (hardwareSpecsStore.size >= 500 && !hardwareSpecsStore.has(key)) {
+        const oldest = hardwareSpecsStore.keys().next().value;
+        if (!oldest) break;
+        hardwareSpecsStore.delete(oldest);
+      }
+      hardwareSpecsStore.set(key, {hostId, hostAlias, hardware});
+      saveHardwareSpecs();
+    }
+    const storedHw = hardware ?? hardwareSpecsStore.get(key)?.hardware;
     const entry: TelemetryReportEntry = {
       key,
       hostId,
       hostAlias,
       cpuTemp: clampTemp(body.cpuTemp),
       gpuTemp: clampTemp(body.gpuTemp),
-      gpuName,
+      gpuName: gpuName ?? storedHw?.gpuName,
       diskTemp: clampTemp(body.diskTemp),
       disks,
+      hardware: storedHw,
       updatedAt: Date.now(),
     };
     telemetryStore.set(key, entry);
@@ -979,7 +1152,25 @@ async function createServer() {
       return;
     }
     pruneTelemetryStore();
-    res.json({items: Array.from(telemetryStore.values())});
+    const merged = new Map<string, TelemetryReportEntry>();
+    for (const [k, hwEntry] of hardwareSpecsStore.entries()) {
+      merged.set(k, {
+        key: k,
+        hostId: hwEntry.hostId,
+        hostAlias: hwEntry.hostAlias,
+        gpuName: hwEntry.hardware.gpuName,
+        disks: [],
+        hardware: hwEntry.hardware,
+        updatedAt: hwEntry.hardware.verifiedAt ?? 0,
+      });
+    }
+    for (const [k, entry] of telemetryStore.entries()) {
+      merged.set(k, {
+        ...entry,
+        hardware: entry.hardware ?? hardwareSpecsStore.get(k)?.hardware,
+      });
+    }
+    res.json({items: Array.from(merged.values())});
   });
 
   app.post('/api/moderation/agent-token', async (req, res) => {
@@ -1024,6 +1215,42 @@ async function createServer() {
 
   app.post('/api/moderation/events', (req, res) => {
     res.set('Cache-Control', 'no-store');
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const matchedWord = typeof body.matchedWord === 'string'
+      ? body.matchedWord.trim().toLocaleLowerCase('ru-RU')
+      : '';
+    if (!matchedWord || matchedWord.length > 64 || /[\u0000-\u001f]/.test(matchedWord)) {
+      res.status(400).json({error: 'Некорректное слово события.'});
+      return;
+    }
+
+    const now = Date.now();
+    // Accept the unified single-station agent key first.
+    const unifiedAuth = getValidatedRemoteAgent(req);
+    if (unifiedAuth) {
+      const hostId = unifiedAuth.agent.hostId;
+      const lastAt = remoteModerationLastEventAt.get(hostId) ?? 0;
+      if (now - lastAt < 5000) {
+        res.status(429).json({error: 'Слишком частые события от агента.'});
+        return;
+      }
+      remoteModerationLastEventAt.set(hostId, now);
+      const event: VoiceModerationEvent = {
+        id: crypto.randomUUID(),
+        hostId,
+        matchedWord,
+        occurredAt: new Date(now).toISOString(),
+      };
+      voiceModerationEvents.push(event);
+      pruneVoiceModerationData(now);
+      res.status(201).json({event});
+      return;
+    }
+    if (isRemoteAgentRevokedForUninstall(req)) {
+      res.status(410).json({uninstall: true, error: 'Агент отменён и удалён администратором.'});
+      return;
+    }
+
     const token = bearerTokenFromHeader(req.headers.authorization);
     if (!token || token.length < 32) {
       res.status(401).json({error: 'Требуется действующий код агента.'});
@@ -1037,16 +1264,11 @@ async function createServer() {
       return;
     }
 
-    const body = (req.body ?? {}) as Record<string, unknown>;
     const hostId = Number(body.hostId);
-    const matchedWord = typeof body.matchedWord === 'string'
-      ? body.matchedWord.trim().toLocaleLowerCase('ru-RU')
-      : '';
     if (hostId !== agent.hostId || !agent.words.has(matchedWord)) {
       res.status(400).json({error: 'Событие не соответствует станции или словарю агента.'});
       return;
     }
-    const now = Date.now();
     if (now - agent.lastEventAt < 5000) {
       res.status(429).json({error: 'Слишком частые события от агента.'});
       return;
@@ -1107,7 +1329,7 @@ async function createServer() {
     for (const [existingHash, entry] of remoteAgentTokens.entries()) {
       if (entry.hostId === hostId) remoteAgentTokens.delete(existingHash);
     }
-    while (remoteAgentTokens.size >= 200) {
+    while (remoteAgentTokens.size >= 2000) {
       const oldest = remoteAgentTokens.keys().next().value;
       if (!oldest) break;
       remoteAgentTokens.delete(oldest);
@@ -1124,26 +1346,68 @@ async function createServer() {
 
   app.post('/api/remote/agent-token/revoke', async (req, res) => {
     res.set('Cache-Control', 'no-store');
+    const body = (req.body ?? {}) as Record<string, unknown>;
     const agentAuth = getValidatedRemoteAgent(req);
     if (agentAuth) {
       remoteAgentTokens.delete(agentAuth.hash);
       remoteSessions.delete(agentAuth.agent.hostId);
+      if (body.uninstallRemote === true) {
+        recordUninstallHash(agentAuth.hash);
+      }
       saveRemoteAgentTokens();
       res.json({ok: true});
       return;
     }
     if (!(await authorizeSmartShellRequest(req, res))) return;
-    const hostId = Number((req.body as Record<string, unknown> | undefined)?.hostId);
+    const hostId = Number(body.hostId);
     if (!Number.isInteger(hostId) || hostId <= 0) {
       res.status(400).json({error: 'Укажите корректный ID станции.'});
       return;
     }
+    const shouldUninstall = body.uninstallRemote !== false;
+    let revokedCount = 0;
     for (const [existingHash, entry] of remoteAgentTokens.entries()) {
-      if (entry.hostId === hostId) remoteAgentTokens.delete(existingHash);
+      if (entry.hostId === hostId) {
+        remoteAgentTokens.delete(existingHash);
+        if (shouldUninstall) recordUninstallHash(existingHash);
+        revokedCount += 1;
+      }
     }
+    remoteModerationLastEventAt.delete(hostId);
     remoteSessions.delete(hostId);
     saveRemoteAgentTokens();
-    res.json({ok: true});
+    res.json({ok: true, revokedCount, uninstallRemote: shouldUninstall});
+  });
+
+  app.post('/api/remote/agent-token/revoke-all', async (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    if (!(await authorizeSmartShellRequest(req, res))) return;
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const shouldUninstall = body.uninstallRemote !== false;
+    pruneRemoteData();
+
+    const revokedCount = remoteAgentTokens.size;
+    const activeSessionsCleared = remoteSessions.size;
+    const voiceTokensCleared = voiceAgentTokens.size;
+
+    if (shouldUninstall) {
+      for (const existingHash of remoteAgentTokens.keys()) {
+        recordUninstallHash(existingHash);
+      }
+    }
+    remoteAgentTokens.clear();
+    remoteSessions.clear();
+    remoteModerationLastEventAt.clear();
+    voiceAgentTokens.clear();
+    saveRemoteAgentTokens();
+
+    res.json({
+      ok: true,
+      revokedCount,
+      activeSessionsCleared,
+      voiceTokensCleared,
+      uninstallRemote: shouldUninstall,
+    });
   });
 
   app.get('/api/remote/hosts', async (req, res) => {
@@ -1157,13 +1421,24 @@ async function createServer() {
       updatedAt: s.updatedAt,
       pendingCommands: s.commandQueue.length,
     }));
-    res.json({items});
+    const registeredHostIds = Array.from(
+      new Set(Array.from(remoteAgentTokens.values()).map((t) => t.hostId))
+    );
+    res.json({
+      items,
+      registeredAgentsCount: registeredHostIds.length,
+      registeredHostIds,
+    });
   });
 
   app.post('/api/remote/frame', express.json({limit: '2mb'}), (req, res) => {
     res.set('Cache-Control', 'no-store');
     const agentAuth = getValidatedRemoteAgent(req);
     if (!agentAuth) {
+      if (isRemoteAgentRevokedForUninstall(req)) {
+        res.status(410).json({uninstall: true, error: 'Агент отменён и удалён администратором.'});
+        return;
+      }
       res.status(401).json({error: 'Требуется действующий код агента экрана.'});
       return;
     }
@@ -1194,7 +1469,7 @@ async function createServer() {
 
     let entry = remoteSessions.get(agentAuth.agent.hostId);
     if (!entry) {
-      while (remoteSessions.size >= 100) {
+      while (remoteSessions.size >= 500) {
         const oldest = remoteSessions.keys().next().value;
         if (oldest === undefined) break;
         remoteSessions.delete(oldest);
@@ -1318,6 +1593,20 @@ async function createServer() {
         return;
       }
       cmd = {id, type, text: cleaned, ts};
+    } else if (type === 'block_input') {
+      const rawSec = Number(body.seconds);
+      if (!Number.isFinite(rawSec) || rawSec < 0 || rawSec > 60) {
+        res.status(400).json({error: 'Укажите длительность блокировки от 0 до 60 сек.'});
+        return;
+      }
+      cmd = {id, type, seconds: Math.round(rawSec), ts};
+    } else if (type === 'monitor_off') {
+      const rawSec = Number(body.seconds ?? 5);
+      if (!Number.isFinite(rawSec) || rawSec < 1 || rawSec > 30) {
+        res.status(400).json({error: 'Укажите длительность отключения монитора от 1 до 30 сек.'});
+        return;
+      }
+      cmd = {id, type, seconds: Math.round(rawSec), ts};
     } else {
       res.status(400).json({error: 'Неизвестная команда управления.'});
       return;
@@ -1344,6 +1633,10 @@ async function createServer() {
     res.set('Cache-Control', 'no-store');
     const agentAuth = getValidatedRemoteAgent(req);
     if (!agentAuth) {
+      if (isRemoteAgentRevokedForUninstall(req)) {
+        res.status(410).json({uninstall: true, error: 'Агент отменён и удалён администратором.'});
+        return;
+      }
       res.status(401).json({error: 'Требуется действующий код агента экрана.'});
       return;
     }

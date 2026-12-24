@@ -849,19 +849,8 @@ export async function fetchHostEvents(
     query eventList {
       eventList(first: 40, page: 1) {
         data {
-          id
           type
-          created_at
-          description
-          initiator {
-            id
-            nickname
-            login
-          }
-          initiatorHost {
-            id
-            alias
-          }
+          timestamp
         }
       }
     }
@@ -873,14 +862,18 @@ export async function fetchHostEvents(
   });
   const err = getFirstErrorMessage(res);
   if (err) {
+    // EventListItem schema varies across SmartShell versions; avoid failing PC monitoring drawer.
+    if (/Cannot query field|Unknown argument|Field .* doesn't exist|Validation/i.test(err)) {
+      return [];
+    }
     throw new Error(err);
   }
   const items = res.data?.eventList?.data;
-  if (items == null) return [];
-  if (!Array.isArray(items)) {
-    throw new Error('SmartShell вернул некорректный список событий.');
-  }
-  return items.filter((ev) => ev.initiatorHost?.id === hostId).slice(0, 15);
+  if (!Array.isArray(items)) return [];
+  const filtered = items.some((ev) => ev.initiatorHost?.id !== undefined)
+    ? items.filter((ev) => ev.initiatorHost?.id === hostId)
+    : items;
+  return filtered.slice(0, 15);
 }
 
 export async function stopHostClientSession(params: {
@@ -949,6 +942,384 @@ export async function moveClientSessionHost(params: {
     throw new Error('SmartShell не подтвердил перенос сессии.');
   }
   return true;
+}
+
+interface IntrospectedTypeRef {
+  kind?: string;
+  name?: string | null;
+  ofType?: IntrospectedTypeRef | null;
+}
+
+interface IntrospectedField {
+  name: string;
+  description?: string | null;
+  args?: Array<{
+    name: string;
+    type: IntrospectedTypeRef;
+  }>;
+}
+
+interface IntrospectedInputField {
+  name: string;
+  description?: string | null;
+  type: IntrospectedTypeRef;
+}
+
+interface DiscoveredTimeMutation {
+  name: string;
+  usesInputObject: boolean;
+  inputTypeName?: string;
+  args: Array<{name: string; type: IntrospectedTypeRef}>;
+  inputFields: IntrospectedInputField[];
+  isAbsoluteSet: boolean;
+}
+
+const timeMutationCache = new Map<string, {resolved: DiscoveredTimeMutation | null; availableSessionMutations: string[]}>();
+
+function unwrapTypeName(ref?: IntrospectedTypeRef | null): string {
+  let cur: IntrospectedTypeRef | null | undefined = ref;
+  for (let i = 0; i < 6 && cur; i++) {
+    if (cur.name) return cur.name;
+    cur = cur.ofType;
+  }
+  return '';
+}
+
+function isNonNullType(ref?: IntrospectedTypeRef | null): boolean {
+  return ref?.kind === 'NON_NULL';
+}
+
+function formatGraphQLType(ref?: IntrospectedTypeRef | null): string {
+  if (!ref) return '';
+  if (ref.kind === 'NON_NULL') return `${formatGraphQLType(ref.ofType)}!`;
+  if (ref.kind === 'LIST') return `[${formatGraphQLType(ref.ofType)}]`;
+  return ref.name || '';
+}
+
+function mapTimeFieldValue(
+  fieldName: string,
+  description: string | null | undefined,
+  typeName: string,
+  mutationName: string,
+  params: {
+    hostId: number;
+    sessionId?: number;
+    userId?: number;
+    minutes: number;
+    currentDurationSec?: number;
+  },
+  isAbsoluteSet: boolean
+): number | undefined {
+  const lower = fieldName.toLowerCase();
+  const isInt = typeName === 'Int' || typeName === 'ID';
+  const isNumeric = typeName === 'Int' || typeName === 'Float';
+
+  if (lower === 'host_id' || lower === 'hostid') {
+    return isInt ? params.hostId : undefined;
+  }
+  if (
+    lower === 'session_id' ||
+    lower === 'client_session_id' ||
+    lower === 'clientsessionid' ||
+    (lower === 'id' && /session/i.test(mutationName))
+  ) {
+    return isInt && params.sessionId ? params.sessionId : undefined;
+  }
+  if (lower === 'id' && /host/i.test(mutationName)) {
+    return isInt ? params.hostId : undefined;
+  }
+  if (lower === 'user_id' || lower === 'client_id' || lower === 'userid' || lower === 'clientid') {
+    return isInt && params.userId ? params.userId : undefined;
+  }
+  if (!isNumeric) return undefined;
+
+  const desc = (description || '').toLowerCase();
+  const mentionsMinutes = /min|минут/.test(lower) || /minute|минут/.test(desc) || /minute/.test(mutationName.toLowerCase());
+  const delta = mentionsMinutes ? params.minutes : params.minutes * 60;
+
+  if (
+    /second|sec|minute|min|duration|time|period|add_time|bonus_time|free_time|value|amount/.test(lower)
+  ) {
+    if (isAbsoluteSet && /duration|time/.test(lower)) {
+      if (params.currentDurationSec === undefined) return undefined;
+      return params.currentDurationSec + (mentionsMinutes ? params.minutes : params.minutes * 60);
+    }
+    return delta;
+  }
+  return undefined;
+}
+
+function canBuildMutationPayload(
+  candidate: DiscoveredTimeMutation,
+  params: {
+    hostId: number;
+    sessionId?: number;
+    userId?: number;
+    minutes: number;
+    currentDurationSec?: number;
+  }
+): {ok: true; vars: Record<string, unknown>; argDefs: string[]; argPass: string[]} | {ok: false} {
+  const vars: Record<string, unknown> = {};
+  const argDefs: string[] = [];
+  const argPass: string[] = [];
+  let hasTimeArg = false;
+
+  if (candidate.usesInputObject && candidate.inputTypeName) {
+    const inputObj: Record<string, unknown> = {};
+    for (const f of candidate.inputFields) {
+      const val = mapTimeFieldValue(
+        f.name,
+        f.description,
+        unwrapTypeName(f.type),
+        candidate.name,
+        params,
+        candidate.isAbsoluteSet
+      );
+      if (val !== undefined) {
+        inputObj[f.name] = val;
+        if (/second|sec|minute|min|duration|time|period|value|amount/i.test(f.name)) {
+          hasTimeArg = true;
+        }
+      } else if (isNonNullType(f.type)) {
+        return {ok: false};
+      }
+    }
+    if (!hasTimeArg) return {ok: false};
+    const inputArg = candidate.args.find((a) => a.name === 'input');
+    if (inputArg) {
+      vars.input = inputObj;
+      argDefs.push(`$input: ${formatGraphQLType(inputArg.type)}`);
+      argPass.push(`input: $input`);
+    }
+    for (const a of candidate.args) {
+      if (a.name === 'input') continue;
+      const val = mapTimeFieldValue(
+        a.name,
+        undefined,
+        unwrapTypeName(a.type),
+        candidate.name,
+        params,
+        candidate.isAbsoluteSet
+      );
+      if (val !== undefined) {
+        vars[a.name] = val;
+        argDefs.push(`$${a.name}: ${formatGraphQLType(a.type)}`);
+        argPass.push(`${a.name}: $${a.name}`);
+      } else if (isNonNullType(a.type)) {
+        return {ok: false};
+      }
+    }
+    return {ok: true, vars, argDefs, argPass};
+  }
+
+  for (const a of candidate.args) {
+    const val = mapTimeFieldValue(
+      a.name,
+      undefined,
+      unwrapTypeName(a.type),
+      candidate.name,
+      params,
+      candidate.isAbsoluteSet
+    );
+    if (val !== undefined) {
+      vars[a.name] = val;
+      argDefs.push(`$${a.name}: ${formatGraphQLType(a.type)}`);
+      argPass.push(`${a.name}: $${a.name}`);
+      if (/second|sec|minute|min|duration|time|period|value|amount/i.test(a.name)) {
+        hasTimeArg = true;
+      }
+    } else if (isNonNullType(a.type)) {
+      return {ok: false};
+    }
+  }
+  if (!hasTimeArg) return {ok: false};
+  return {ok: true, vars, argDefs, argPass};
+}
+
+async function discoverTimeMutation(params: {
+  token: string;
+  endpointKey: EndpointKey;
+  hostId: number;
+  sessionId?: number;
+  userId?: number;
+  minutes: number;
+  currentDurationSec?: number;
+}): Promise<{resolved: DiscoveredTimeMutation | null; availableSessionMutations: string[]}> {
+  const cached = timeMutationCache.get(params.endpointKey);
+  if (cached) return cached;
+
+  const res = await executeGraphQL<{
+    __type?: {fields?: IntrospectedField[]};
+  }>({
+    token: params.token,
+    endpointKey: params.endpointKey,
+    query: `
+      query DiscoverTimeMutation {
+        __type(name: "Mutation") {
+          fields {
+            name
+            description
+            args {
+              name
+              type {
+                kind
+                name
+                ofType {
+                  kind
+                  name
+                  ofType {
+                    kind
+                    name
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    `,
+  });
+
+  const fields = res.data?.__type?.fields ?? [];
+  const availableSessionMutations = fields
+    .map((f) => f.name)
+    .filter((name) => /session|host|time|duration|bonus|free/i.test(name))
+    .slice(0, 12);
+
+  const excludeRe =
+    /delete|remove|stop|finish|end|close|cancel|penalty|lock|block|shutdown|reboot|logoff|service|note|comment|command|booking|tariff|good|order|payment|deposit|price|cost|create|start|move|transfer|wake|change.*host/i;
+  const includeRe =
+    /(session|host).*(time|duration|minute|second|extend|prolong|compensat)|(time|duration|minute|second|extend|prolong|compensat).*(session|host)/i;
+
+  const candidates = fields.filter(
+    (f) => includeRe.test(f.name) && !excludeRe.test(f.name)
+  );
+
+  let resolved: DiscoveredTimeMutation | null = null;
+  for (const field of candidates) {
+    const args = field.args ?? [];
+    const inputArg = args.find((a) => a.name === 'input');
+    const inputTypeName = inputArg ? unwrapTypeName(inputArg.type) : '';
+    let inputFields: IntrospectedInputField[] = [];
+    if (inputArg && inputTypeName) {
+      const typeRes = await executeGraphQL<{
+        __type?: {inputFields?: IntrospectedInputField[]};
+      }>({
+        token: params.token,
+        endpointKey: params.endpointKey,
+        query: `
+          query InspectTimeInput($name: String!) {
+            __type(name: $name) {
+              inputFields {
+                name
+                description
+                type {
+                  kind
+                  name
+                  ofType {
+                    kind
+                    name
+                  }
+                }
+              }
+            }
+          }
+        `,
+        variables: {name: inputTypeName},
+      });
+      inputFields = typeRes.data?.__type?.inputFields ?? [];
+    }
+
+    const candidate: DiscoveredTimeMutation = {
+      name: field.name,
+      usesInputObject: Boolean(inputArg && inputFields.length > 0),
+      inputTypeName: inputTypeName || undefined,
+      args,
+      inputFields,
+      isAbsoluteSet: /^(set|update)/i.test(field.name),
+    };
+    const check = canBuildMutationPayload(candidate, params);
+    if (check.ok) {
+      resolved = candidate;
+      break;
+    }
+  }
+
+  const out = {resolved, availableSessionMutations};
+  if (fields.length > 0) {
+    timeMutationCache.set(params.endpointKey, out);
+  }
+  return out;
+}
+
+export async function addClientSessionMinutes(params: {
+  token: string;
+  endpointKey: EndpointKey;
+  hostId: number;
+  sessionId?: number;
+  userId?: number;
+  minutes: number;
+  currentDurationSec?: number;
+}): Promise<{mutationName: string; minutes: number}> {
+  if (!Number.isInteger(params.hostId) || params.hostId <= 0) {
+    throw new Error('Некорректный ID станции.');
+  }
+  if (!Number.isInteger(params.minutes) || params.minutes <= 0 || params.minutes > 1440) {
+    throw new Error('Некорректное количество минут.');
+  }
+
+  const discovered = await discoverTimeMutation(params);
+  if (!discovered.resolved) {
+    const hints = discovered.availableSessionMutations.length > 0
+      ? ` Доступные операции: ${discovered.availableSessionMutations.join(', ')}.`
+      : '';
+    throw new Error(
+      `API SmartShell не предоставляет прямой метод добавления минут к сессии.${hints} Продлите время через пополнение депозита или панель SmartShell.`
+    );
+  }
+
+  const built = canBuildMutationPayload(discovered.resolved, params);
+  if (!built.ok) {
+    throw new Error(
+      `Для операции ${discovered.resolved.name} не хватает данных активной сессии.`
+    );
+  }
+
+  const defs = built.argDefs.length > 0 ? `(${built.argDefs.join(', ')})` : '';
+  const callArgs = built.argPass.length > 0 ? `(${built.argPass.join(', ')})` : '';
+  const query = `
+    mutation AddSessionMinutes${defs} {
+      ${discovered.resolved.name}${callArgs} {
+        id
+      }
+    }
+  `;
+
+  const res = await executeGraphQL<Record<string, unknown>>({
+    token: params.token,
+    endpointKey: params.endpointKey,
+    query,
+    variables: built.vars,
+  });
+
+  const err = getFirstErrorMessage(res);
+  if (err) {
+    // Retry once without selection set if the mutation returns a scalar (e.g. Boolean)
+    if (/must not have a selection/i.test(err)) {
+      const scalarRes = await executeGraphQL<Record<string, unknown>>({
+        token: params.token,
+        endpointKey: params.endpointKey,
+        query: `mutation AddSessionMinutes${defs} { ${discovered.resolved.name}${callArgs} }`,
+        variables: built.vars,
+      });
+      const scalarErr = getFirstErrorMessage(scalarRes);
+      if (scalarErr) throw new Error(scalarErr);
+      return {mutationName: discovered.resolved.name, minutes: params.minutes};
+    }
+    throw new Error(err);
+  }
+
+  return {mutationName: discovered.resolved.name, minutes: params.minutes};
 }
 
 export async function fetchLocalTelemetry(token: string): Promise<LocalHardwareTelemetry[]> {

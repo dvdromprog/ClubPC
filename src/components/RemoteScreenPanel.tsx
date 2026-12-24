@@ -1,6 +1,5 @@
 import React, {useCallback, useEffect, useRef, useState} from 'react';
 import {
-  Download,
   Hand,
   Maximize2,
   Minimize2,
@@ -11,9 +10,7 @@ import {
   ShieldAlert,
 } from 'lucide-react';
 import {
-  downloadRemoteScreenAgentPs1,
   fetchRemoteFrame,
-  issueRemoteAgentToken,
   revokeRemoteAgentToken,
   sendRemoteControlCommand,
 } from '../lib/remoteApi';
@@ -45,11 +42,9 @@ export const RemoteScreenPanel: React.FC<RemoteScreenPanelProps> = ({
   const [agentOnline, setAgentOnline] = useState(false);
   const [controlEnabled, setControlEnabled] = useState(false);
   const [fullscreen, setFullscreen] = useState(false);
-  const [issuing, setIssuing] = useState(false);
   const [revoking, setRevoking] = useState(false);
   const [textInput, setTextInput] = useState('');
   const [feedback, setFeedback] = useState<{type: 'ok' | 'err'; text: string} | null>(null);
-  const [lastIssuedAt, setLastIssuedAt] = useState<string | null>(null);
 
   const imgRef = useRef<HTMLImageElement | null>(null);
   const lastMoveSentRef = useRef(0);
@@ -80,7 +75,6 @@ export const RemoteScreenPanel: React.FC<RemoteScreenPanelProps> = ({
     setControlEnabled(false);
     setFeedback(null);
     setFullscreen(false);
-    setLastIssuedAt(null);
 
     let active = true;
     const run = async () => {
@@ -106,43 +100,20 @@ export const RemoteScreenPanel: React.FC<RemoteScreenPanelProps> = ({
     return () => window.removeEventListener('keydown', onKey);
   }, [fullscreen]);
 
-  const handleDownloadAgent = async () => {
-    setIssuing(true);
-    setFeedback(null);
-    try {
-      const issued = await issueRemoteAgentToken(session, hostId);
-      downloadRemoteScreenAgentPs1({
-        serverOrigin: window.location.origin,
-        hostId,
-        hostLabel,
-        agentToken: issued.token,
-      });
-      setLastIssuedAt(
-        new Date().toLocaleTimeString('ru-RU', {hour: '2-digit', minute: '2-digit'})
-      );
-      setFeedback({
-        type: 'ok',
-        text: `Единый агент для ${hostLabel} скачан. Запустите его один раз от имени администратора — он сам пропишется в автозагрузку Windows и будет работать после каждой перезагрузки.`,
-      });
-    } catch (err) {
-      setFeedback({
-        type: 'err',
-        text: err instanceof Error ? err.message : 'Не удалось создать агент экрана.',
-      });
-    } finally {
-      setIssuing(false);
-    }
-  };
+
 
   const handleRevoke = async () => {
     setRevoking(true);
     setFeedback(null);
     try {
-      await revokeRemoteAgentToken(session, hostId);
+      await revokeRemoteAgentToken(session, hostId, true);
       setAgentOnline(false);
       setControlEnabled(false);
       setFrameUrl(null);
-      setFeedback({type: 'ok', text: `Сеанс трансляции экрана для ${hostLabel} остановлен.`});
+      setFeedback({
+        type: 'ok',
+        text: `Агент для ${hostLabel} отменён — при следующем отклике он сам удалится с ПК.`,
+      });
     } catch (err) {
       setFeedback({
         type: 'err',
@@ -312,8 +283,8 @@ export const RemoteScreenPanel: React.FC<RemoteScreenPanelProps> = ({
               Трансляция экрана пока не запущена
             </div>
             <p className="text-[11px] text-slate-400 leading-relaxed">
-              Скачайте единый агент для {hostLabel} и запустите один раз — он сам добавится в
-              автозагрузку Windows и будет постоянно передавать экран, управление и телеметрию.
+              Нажмите кнопку «Скачать агент» в верхней панели, выберите {hostLabel} и запустите
+              файл один раз от имени администратора.
             </p>
           </div>
         )}
@@ -361,18 +332,12 @@ export const RemoteScreenPanel: React.FC<RemoteScreenPanelProps> = ({
       )}
 
       {/* Agent Actions */}
-      <div className="flex flex-wrap items-center gap-2">
-        <button
-          type="button"
-          disabled={issuing}
-          onClick={() => void handleDownloadAgent()}
-          className="h-8 px-3 rounded-lg bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap"
-        >
-          <Download className="w-3.5 h-3.5" />
-          <span>{issuing ? 'Генерация...' : 'Скачать единый агент (.ps1)'}</span>
-        </button>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <span className="text-[11px] text-slate-500 dark:text-slate-400">
+          Установка и обновление: единая кнопка «Скачать агент» вверху.
+        </span>
 
-        {(agentOnline || lastIssuedAt) && (
+        {agentOnline && (
           <button
             type="button"
             disabled={revoking}
@@ -380,14 +345,8 @@ export const RemoteScreenPanel: React.FC<RemoteScreenPanelProps> = ({
             className="h-8 px-3 rounded-lg border border-red-200 dark:border-red-900/60 text-red-700 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30 disabled:opacity-60 text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap"
           >
             <PowerOff className="w-3.5 h-3.5" />
-            <span>{revoking ? 'Отзыв...' : 'Отозвать ключ агента'}</span>
+            <span>{revoking ? 'Удаление...' : 'Отменить и удалить агент'}</span>
           </button>
-        )}
-
-        {lastIssuedAt && (
-          <span className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
-            Постоянный ключ выдан в {lastIssuedAt} (автозапуск после перезагрузки)
-          </span>
         )}
       </div>
 

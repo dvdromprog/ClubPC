@@ -27,6 +27,7 @@ import {PoliciesView} from './components/PoliciesView';
 import {PWAInstallButton} from './components/PWAInstallButton';
 import {SberQrPaymentView} from './components/SberQrPaymentView';
 import {ShiftOpsView} from './components/ShiftOpsView';
+import {UnifiedAgentButton} from './components/UnifiedAgentButton';
 import {
   claimHandoffSession,
   fetchBookings,
@@ -654,6 +655,11 @@ export default function App() {
           </div>
 
           <div className="shrink-0 flex items-center gap-2.5">
+            <UnifiedAgentButton
+              session={session}
+              hosts={hosts}
+              hostRuleProfiles={hostRuleProfiles}
+            />
             <PWAInstallButton />
             {showRefreshAction ? (
               <button

@@ -44,6 +44,21 @@ export interface HostCountersSummary {
   disk_status?: HostDiskInfo[] | null;
 }
 
+export interface HardwareSpecs {
+  cpuName?: string;
+  cpuCores?: number;
+  cpuThreads?: number;
+  gpuName?: string;
+  gpuVramGb?: number;
+  ramTotalGb?: number;
+  ramDetail?: string;
+  motherboard?: string;
+  storage?: string[];
+  osName?: string;
+  resolution?: string;
+  verifiedAt?: number;
+}
+
 export interface LocalHardwareTelemetry {
   key: string;
   hostId?: number;
@@ -59,6 +74,7 @@ export interface LocalHardwareTelemetry {
     usedGb?: number;
     totalGb?: number;
   }>;
+  hardware?: HardwareSpecs;
   updatedAt: number;
 }
 
@@ -95,10 +111,15 @@ export interface HostDetail extends HostOverview {
 }
 
 export interface HostEventItem {
-  id: number;
+  id?: number | string | null;
   type?: string | null;
+  timestamp?: string | null;
   created_at?: string | null;
   description?: string | null;
+  settings?: Array<{
+    alias?: string | null;
+    value?: string | null;
+  }> | null;
   initiator?: {
     id?: number;
     nickname?: string | null;
@@ -249,7 +270,9 @@ export type RemoteControlPayload =
   | {hostId: number; type: 'mouse_dblclick'; x: number; y: number}
   | {hostId: number; type: 'mouse_wheel'; delta: number}
   | {hostId: number; type: 'hotkey'; key: RemoteHotkey}
-  | {hostId: number; type: 'text'; text: string};
+  | {hostId: number; type: 'text'; text: string}
+  | {hostId: number; type: 'block_input'; seconds: number}
+  | {hostId: number; type: 'monitor_off'; seconds: number};
 
 export interface SberConfigStatus {
   acquiringConfigured: boolean;

@@ -1,8 +1,9 @@
-import React, {useEffect, useMemo, useState} from 'react';
-import {AlertTriangle, Download, MessageSquareWarning, ShieldCheck, XCircle} from 'lucide-react';
+import React, {useEffect, useMemo, useRef, useState} from 'react';
+import {AlertTriangle, MessageSquareWarning, MonitorOff, ShieldCheck, XCircle} from 'lucide-react';
 import {fetchHostDetails, sendHostsCommand, stopHostClientSession} from '../lib/smartshellApi';
+import {loadStoredAgentSettings, saveStoredAgentSettings} from '../lib/agentConfig';
+import {sendRemoteControlCommand} from '../lib/remoteApi';
 import {
-  createVoiceAgentToken,
   fetchVoiceModerationEvents,
   type VoiceModerationEvent,
 } from '../lib/voiceModerationApi';
@@ -11,141 +12,42 @@ import type {AuthSession, HostOverview, HostRuleProfile} from '../types/smartshe
 interface VoiceModerationPanelProps {
   session: AuthSession | null;
   hosts: HostOverview[];
-  serverUrl: string;
+  serverUrl?: string;
   hostRuleProfiles: Record<number, HostRuleProfile>;
-}
-
-const INITIAL_WORDS = ['дурак', 'идиот', 'блин', 'чёрт'];
-
-function powershellLiteral(value: string): string {
-  return `'${value.replace(/'/g, "''")}'`;
-}
-
-function createAgentScript(serverUrl: string, agentToken: string, hostId: number, words: string[]) {
-  const wordList = words.map(powershellLiteral).join(', ');
-  return `\uFEFF# ShellDeck voice moderation agent for Windows PowerShell 5.1
-# Local speech recognition only. Audio and full transcripts are never saved or sent.
-$ErrorActionPreference = 'Stop'
-$ShellDeckUrl = ${powershellLiteral(serverUrl)}
-$AgentToken = ${powershellLiteral(agentToken)}
-$RevokeUrl = "$ShellDeckUrl/api/moderation/agent-token/revoke"
-$HostId = ${hostId}
-$Words = @(${wordList})
-
-function Revoke-AgentToken {
-  try {
-    Invoke-RestMethod -Uri $RevokeUrl -Method Post -Headers @{ Authorization = "Bearer $AgentToken" } -TimeoutSec 5 | Out-Null
-  } catch {
-    Write-Host 'Код агента не отозван сразу и истечёт автоматически через 12 часов.' -ForegroundColor Yellow
-  }
-}
-
-$consentText = @"
-Голосовая модерация будет включена на этом игровом ПК.
-
-Речь с микрофона распознаётся локально на этом ПК. Аудио и полный текст разговора не сохраняются и не отправляются. Администратору передаются только совпавшее слово, ID этого ПК и время события.
-
-Программа работает в видимом окне PowerShell. Нажмите Ctrl+C, чтобы остановить её. Вы согласны?
-"@
-try {
-  Add-Type -AssemblyName System.Windows.Forms
-  $consent = [System.Windows.Forms.MessageBox]::Show($consentText, 'ShellDeck — голосовая модерация', [System.Windows.Forms.MessageBoxButtons]::YesNo, [System.Windows.Forms.MessageBoxIcon]::Information)
-} catch {
-  Revoke-AgentToken
-  Write-Host "Не удалось показать окно согласия: $($_.Exception.Message)" -ForegroundColor Red
-  exit 1
-}
-if ($consent -ne [System.Windows.Forms.DialogResult]::Yes) {
-  Revoke-AgentToken
-  Write-Host 'Согласие не дано. Микрофон не активирован.'
-  exit 0
-}
-
-try {
-  Add-Type -AssemblyName System.Speech
-  $culture = [System.Globalization.CultureInfo]::GetCultureInfo('ru-RU')
-  $recognizer = New-Object System.Speech.Recognition.SpeechRecognitionEngine($culture)
-  $choices = New-Object System.Speech.Recognition.Choices
-  foreach ($word in $Words) { $choices.Add($word) }
-  $grammarBuilder = New-Object System.Speech.Recognition.GrammarBuilder($culture)
-  $grammarBuilder.Append($choices)
-  $recognizer.LoadGrammar((New-Object System.Speech.Recognition.Grammar($grammarBuilder)))
-  $recognizer.SetInputToDefaultAudioDevice()
-} catch {
-  Revoke-AgentToken
-  Write-Host "Не удалось запустить локальное распознавание: $($_.Exception.Message)" -ForegroundColor Red
-  exit 1
-}
-
-Write-Host 'Согласие получено. Распознавание выполняется локально; Ctrl+C останавливает агент.'
-$lastReported = @{}
-try {
-  while ($true) {
-    $result = $recognizer.Recognize([TimeSpan]::FromSeconds(3))
-    if (-not $result -or $result.Confidence -lt 0.70) { continue }
-    $matchedWord = $result.Text.Trim().ToLowerInvariant()
-    if ($Words -notcontains $matchedWord) { continue }
-    $now = [DateTimeOffset]::UtcNow
-    if ($lastReported.ContainsKey($matchedWord) -and ($now - $lastReported[$matchedWord]).TotalSeconds -lt 15) {
-      continue
-    }
-    $lastReported[$matchedWord] = $now
-    $payload = @{ hostId = $HostId; matchedWord = $matchedWord } | ConvertTo-Json -Compress
-    try {
-      Invoke-RestMethod -Uri "$ShellDeckUrl/api/moderation/events" -Method Post -Headers @{ Authorization = "Bearer $AgentToken" } -ContentType 'application/json; charset=utf-8' -Body ([Text.Encoding]::UTF8.GetBytes($payload)) -TimeoutSec 5 | Out-Null
-      Write-Host "Совпадение отправлено администратору: $matchedWord"
-    } catch {
-      Write-Host "Не удалось отправить событие: $($_.Exception.Message)" -ForegroundColor Yellow
-    }
-  }
-} finally {
-  Revoke-AgentToken
-  $recognizer.Dispose()
-}`;
 }
 
 export const VoiceModerationPanel: React.FC<VoiceModerationPanelProps> = ({
   session,
   hosts,
-  serverUrl,
-  hostRuleProfiles,
 }) => {
-  const [words, setWords] = useState(INITIAL_WORDS);
+  const [words, setWords] = useState<string[]>(() => loadStoredAgentSettings().moderationWords);
+  const [autoMonitorOff, setAutoMonitorOff] = useState<boolean>(
+    () => loadStoredAgentSettings().autoMonitorOffOnViolation
+  );
   const [newWord, setNewWord] = useState('');
-  const [selectedHostId, setSelectedHostId] = useState('');
   const [events, setEvents] = useState<VoiceModerationEvent[]>([]);
   const [dismissedEvents, setDismissedEvents] = useState<Set<string>>(new Set());
   const [eventsError, setEventsError] = useState('');
   const [actionFeedback, setActionFeedback] = useState('');
-  const [agentBusy, setAgentBusy] = useState(false);
   const [busyEventId, setBusyEventId] = useState<string | null>(null);
+  const seenEventIdsRef = useRef<Set<string> | null>(null);
+  const autoMonitorOffRef = useRef(autoMonitorOff);
+
+  useEffect(() => {
+    autoMonitorOffRef.current = autoMonitorOff;
+    saveStoredAgentSettings({autoMonitorOffOnViolation: autoMonitorOff});
+  }, [autoMonitorOff]);
 
   const normalizedWords = useMemo(
     () => [...new Set(words.map((word) => word.trim().toLocaleLowerCase('ru-RU')).filter(Boolean))],
     [words]
   );
-  const serverUrlIsLocalOnly = useMemo(() => {
-    try {
-      const hostname = new URL(serverUrl).hostname.toLowerCase();
-      return (
-        hostname === 'localhost' ||
-        hostname === '[::1]' ||
-        /^127(?:\.\d{1,3}){3}$/.test(hostname)
-      );
-    } catch {
-      return true;
-    }
-  }, [serverUrl]);
-  const visibleEvents = events.filter((event) => !dismissedEvents.has(event.id));
-  const selectedHostProfile = hostRuleProfiles[Number(selectedHostId)];
-  const selectedHostMonitoringEnabled =
-    selectedHostProfile?.rulesEnabled !== false && selectedHostProfile?.profanityMonitor !== false;
 
   useEffect(() => {
-    if (!hosts.some((host) => String(host.id) === selectedHostId)) {
-      setSelectedHostId(hosts[0] ? String(hosts[0].id) : '');
-    }
-  }, [hosts, selectedHostId]);
+    saveStoredAgentSettings({moderationWords: normalizedWords});
+  }, [normalizedWords]);
+
+  const visibleEvents = events.filter((event) => !dismissedEvents.has(event.id));
 
   useEffect(() => {
     if (!session) {
@@ -160,6 +62,35 @@ export const VoiceModerationPanel: React.FC<VoiceModerationPanelProps> = ({
       try {
         const nextEvents = await fetchVoiceModerationEvents(session.accessToken);
         if (active) {
+          if (seenEventIdsRef.current === null) {
+            seenEventIdsRef.current = new Set(nextEvents.map((ev) => ev.id));
+          } else if (autoMonitorOffRef.current) {
+            const nowMs = Date.now();
+            for (const ev of nextEvents) {
+              if (!seenEventIdsRef.current.has(ev.id)) {
+                seenEventIdsRef.current.add(ev.id);
+                const evAgeMs = nowMs - new Date(ev.occurredAt).getTime();
+                if (Number.isFinite(evAgeMs) && evAgeMs < 120_000) {
+                  void sendRemoteControlCommand(session, {
+                    hostId: ev.hostId,
+                    type: 'monitor_off',
+                    seconds: 5,
+                  }).then(() => {
+                    if (active) {
+                      const host = hosts.find((item) => item.id === ev.hostId);
+                      setActionFeedback(
+                        `Авто: монитор на ${host?.alias || `ПК #${ev.hostId}`} отключён на 5 сек после нарушения.`
+                      );
+                    }
+                  }).catch(() => {
+                    // Agent may be offline or already handled locally
+                  });
+                }
+              }
+            }
+          } else {
+            for (const ev of nextEvents) seenEventIdsRef.current.add(ev.id);
+          }
           setEvents(nextEvents);
           setEventsError('');
         }
@@ -179,7 +110,7 @@ export const VoiceModerationPanel: React.FC<VoiceModerationPanelProps> = ({
       active = false;
       window.clearInterval(timer);
     };
-  }, [session]);
+  }, [session, hosts]);
 
   const addWord = (event: React.FormEvent) => {
     event.preventDefault();
@@ -188,43 +119,6 @@ export const VoiceModerationPanel: React.FC<VoiceModerationPanelProps> = ({
     if (normalizedWords.includes(word.toLocaleLowerCase('ru-RU'))) return;
     setWords((current) => [...current, word]);
     setNewWord('');
-  };
-
-  const downloadAgent = async () => {
-    const hostId = Number(selectedHostId);
-    if (!session || !Number.isInteger(hostId) || hostId <= 0 || normalizedWords.length === 0) return;
-    if (serverUrlIsLocalOnly) {
-      setActionFeedback('Откройте ShellDeck по IP-адресу или имени сервера, доступному с игрового ПК, а затем скачайте агента.');
-      return;
-    }
-    setAgentBusy(true);
-    setActionFeedback('');
-    try {
-      const {token} = await createVoiceAgentToken(
-        session.accessToken,
-        hostId,
-        normalizedWords
-      );
-      const script = createAgentScript(serverUrl, token, hostId, normalizedWords);
-      const blob = new Blob([script], {type: 'text/plain;charset=utf-8'});
-      const url = URL.createObjectURL(blob);
-      const anchor = document.createElement('a');
-      anchor.href = url;
-      anchor.download = `shelldeck-voice-agent-${hostId}.ps1`;
-      document.body.appendChild(anchor);
-      anchor.click();
-      anchor.remove();
-      URL.revokeObjectURL(url);
-      setActionFeedback(
-        'Агент привязан к выбранному ПК. Код действует 12 часов; запускайте сценарий только после уведомления и согласия игрока.'
-      );
-    } catch (error) {
-      setActionFeedback(
-        error instanceof Error ? error.message : 'Не удалось подготовить агент.'
-      );
-    } finally {
-      setAgentBusy(false);
-    }
   };
 
   const handleEventAction = async (
@@ -287,6 +181,33 @@ export const VoiceModerationPanel: React.FC<VoiceModerationPanelProps> = ({
     }
   };
 
+  const handleMonitorOffEvent = async (event: VoiceModerationEvent) => {
+    if (!session) {
+      setActionFeedback('Войдите в SmartShell, чтобы выполнить действие.');
+      return;
+    }
+    const host = hosts.find((item) => item.id === event.hostId);
+    const hostLabel = host?.alias || `ПК #${event.hostId}`;
+    setBusyEventId(event.id);
+    setActionFeedback('');
+    try {
+      await sendRemoteControlCommand(session, {
+        hostId: event.hostId,
+        type: 'monitor_off',
+        seconds: 5,
+      });
+      setActionFeedback(`Монитор на ${hostLabel} отключён на 5 сек.`);
+    } catch (error) {
+      setActionFeedback(
+        error instanceof Error
+          ? error.message
+          : `Агент не подключён на ${hostLabel} — не удалось отключить монитор.`
+      );
+    } finally {
+      setBusyEventId(null);
+    }
+  };
+
   return (
     <section className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] p-6 space-y-4">
       <div className="flex items-start gap-3">
@@ -343,55 +264,26 @@ export const VoiceModerationPanel: React.FC<VoiceModerationPanelProps> = ({
         )}
       </div>
 
-      <div className="flex flex-col sm:flex-row gap-2">
-        <select
-          value={selectedHostId}
-          onChange={(event) => setSelectedHostId(event.target.value)}
-          aria-label="ПК для агента голосовой модерации"
-          className="h-9 flex-1 min-w-0 px-3 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0B0F17] text-xs"
-        >
-          <option value="">Выберите ПК...</option>
-          {hosts.map((host) => (
-            <option key={host.id} value={String(host.id)}>
-              {host.alias || `ПК #${host.position ?? host.id}`} ({host.online ? 'В сети' : 'Офлайн'})
-            </option>
-          ))}
-        </select>
-        <button
-          type="button"
-          onClick={() => void downloadAgent()}
-          disabled={
-            !session ||
-            !selectedHostId ||
-            !normalizedWords.length ||
-            agentBusy ||
-            serverUrlIsLocalOnly ||
-            !selectedHostMonitoringEnabled
-          }
-          className="h-9 px-3 rounded-lg bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white text-xs font-medium inline-flex items-center justify-center gap-2"
-        >
-          <Download className="w-3.5 h-3.5" />
-          {agentBusy ? 'Подготовка...' : 'Скачать агента для этого ПК'}
-        </button>
-      </div>
-      {serverUrlIsLocalOnly && (
-        <p role="alert" className="text-xs text-amber-700 dark:text-amber-300">
-          Панель открыта через localhost. Игровые ПК не смогут подключиться по этому адресу;
-          откройте её по локальному IP или имени сервера клуба.
-        </p>
-      )}
-      {!selectedHostMonitoringEnabled && selectedHostId && (
-        <p role="alert" className="text-xs text-amber-700 dark:text-amber-300">
-          Включите «Контроль лексики» и «Правила» для выбранного ПК в таблице выше. Уже запущенный
-          агент нужно отдельно остановить на этой станции клавишами Ctrl+C.
-        </p>
-      )}
+      <label className="flex items-start gap-2.5 rounded-lg border border-amber-200 dark:border-amber-900/60 bg-amber-50/70 dark:bg-amber-950/20 p-3 text-xs cursor-pointer">
+        <input
+          type="checkbox"
+          checked={autoMonitorOff}
+          onChange={(event) => setAutoMonitorOff(event.target.checked)}
+          className="mt-0.5 w-4 h-4 rounded border-slate-300 text-amber-600"
+        />
+        <span className="text-slate-800 dark:text-slate-200 leading-relaxed">
+          <span className="font-medium">Отключать монитор на 5 сек при нарушении правил</span>
+          <span className="block text-[11px] text-slate-600 dark:text-slate-400">
+            Автоматически гасит монитор на 5 секунд при новом срабатывании (и встраивается прямо в
+            единый файл агента для мгновенной реакции без задержек).
+          </span>
+        </span>
+      </label>
 
-      <div className="rounded-lg border border-amber-200 dark:border-amber-900/60 bg-amber-50 dark:bg-amber-950/30 p-3 text-xs text-amber-900 dark:text-amber-200">
-        На игровом ПК нужно запустить скачанный `.ps1` в видимом окне PowerShell и согласиться в
-        отдельном окне. Отказ не включает микрофон. Остановка — `Ctrl+C`; агент и события работают
-        только пока запущен ShellDeck-сервер. Код агента привязан к одному ПК и истекает через 12
-        часов. Совпадение речи может быть ошибочным, поэтому санкции автоматически не применяются.
+      <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-[#0B0F17] p-3 text-xs text-slate-600 dark:text-slate-400">
+        Словарь и настройка отключения монитора сохраняются автоматически и встраиваются в единый
+        файл при нажатии кнопки «Скачать агент» в верхней панели. Распознавание работает локально и
+        не мешает экрану и телеметрии.
       </div>
 
       {(eventsError || actionFeedback) && (
@@ -433,6 +325,15 @@ export const VoiceModerationPanel: React.FC<VoiceModerationPanelProps> = ({
                 <button
                   type="button"
                   disabled={!session || busyEventId !== null}
+                  onClick={() => void handleMonitorOffEvent(event)}
+                  className="h-8 px-2.5 rounded-md border border-amber-300 dark:border-amber-800 text-amber-700 dark:text-amber-300 text-xs inline-flex items-center gap-1.5 disabled:opacity-50"
+                >
+                  <MonitorOff className="w-3.5 h-3.5" />
+                  Монитор 5 сек
+                </button>
+                <button
+                  type="button"
+                  disabled={!session || busyEventId !== null}
                   onClick={() => void handleEventAction(event, 'warn')}
                   className="h-8 px-2.5 rounded-md border border-blue-200 dark:border-blue-800 text-blue-700 dark:text-blue-300 text-xs inline-flex items-center gap-1.5 disabled:opacity-50"
                 >
@@ -463,8 +364,9 @@ export const VoiceModerationPanel: React.FC<VoiceModerationPanelProps> = ({
       </div>
       <p className="flex items-start gap-2 text-[11px] text-slate-500 dark:text-slate-400">
         <AlertTriangle className="w-3.5 h-3.5 mt-0.5 shrink-0" />
-        Отправка предупреждения или завершение сессии доступны только администратору и требуют
-        подтверждения. Экран, монитор, мышь и звук автоматически не блокируются.
+        Отправка предупреждения и завершение сессии требуют подтверждения администратора. Отключение
+        монитора на 5 сек доступно вручную на каждом событии или автоматически при включении галочки
+        выше (монитор автоматически включается обратно через 5 секунд).
       </p>
     </section>
   );
