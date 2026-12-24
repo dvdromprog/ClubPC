@@ -489,7 +489,7 @@ function Get-HardwareInventory {
         $np = $nvInfo.Split(',', 2)
         $gpuName = $np[0].Trim()
         $mb = 0.0
-        if ([double]::TryParse($np[1].Trim(), [ref]$mb) -and $mb -gt 0) {
+        if ([double]::TryParse($np[1].Trim(), [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$mb) -and $mb -gt 0) {
           $gpuVramGb = [math]::Round($mb / 1024.0, 1)
         }
       }
@@ -511,8 +511,14 @@ function Get-HardwareInventory {
         # Читаем реальный объём VRAM из реестра (обходит лимит 4 ГБ у AdapterRAM)
         $regPaths = Get-ItemProperty 'HKLM:\SYSTEM\ControlSet001\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}\0*' -ErrorAction SilentlyContinue
         foreach ($rp in $regPaths) {
-          if ($rp.DriverDesc -and ($rp.DriverDesc -eq $bestGpu.Name) -and $rp.'HardwareInformation.qwMemorySize') {
-            $qw = [double]$rp.'HardwareInformation.qwMemorySize'
+          if ($rp.DriverDesc -and ($rp.DriverDesc -eq $bestGpu.Name) -and $null -ne $rp.'HardwareInformation.qwMemorySize') {
+            $rawMem = $rp.'HardwareInformation.qwMemorySize'
+            $qw = 0.0
+            if ($rawMem -is [byte[]] -and $rawMem.Length -ge 8) {
+              $qw = [double][BitConverter]::ToUInt64($rawMem, 0)
+            } else {
+              $qw = [double]$rawMem
+            }
             if ($qw -gt 0) { $gpuVramGb = [math]::Round($qw / 1GB, 1) }
             break
           }
@@ -622,8 +628,8 @@ function Send-HardwareTelemetry {
     $nv = & nvidia-smi --query-gpu=temperature.gpu,name --format=csv,noheader,nounits 2>$null | Select-Object -First 1
     if ($nv -and $nv.Contains(',')) {
       $parts = $nv.Split(',', 2)
-      $tVal = 0
-      if ([double]::TryParse($parts[0].Trim(), [ref]$tVal)) { $gpuTemp = $tVal }
+      $tVal = 0.0
+      if ([double]::TryParse($parts[0].Trim(), [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$tVal)) { $gpuTemp = $tVal }
       $gpuName = $parts[1].Trim()
     }
   }
@@ -632,7 +638,8 @@ function Send-HardwareTelemetry {
   try {
     $tz = Get-CimInstance -Namespace root/WMI -ClassName MSAcpi_ThermalZoneTemperature -ErrorAction SilentlyContinue | Select-Object -First 1
     if ($tz -and $tz.CurrentTemperature) {
-      $cpuTemp = [math]::Round(($tz.CurrentTemperature - 2732) / 10.0, 1)
+      $cand = [math]::Round(($tz.CurrentTemperature - 2732) / 10.0, 1)
+      if ($cand -ge 15 -and $cand -le 115) { $cpuTemp = $cand }
     }
   } catch {}
   if ($null -eq $cpuTemp) {

@@ -912,40 +912,41 @@ export const HallView: React.FC<HallViewProps> = ({
     setBulkFeedback(null);
     try {
       if (action === 'PENALTY_5S') {
-        let lockedAny = 0;
-        for (const id of bulkSelectedIds) {
-          const [shellRes, agentRes] = await Promise.allSettled([
-            sendHostPenalty({
-              token: session.accessToken,
-              endpointKey: session.endpointKey,
-              hostId: id,
-              seconds: 5,
-            }),
-            sendRemoteControlCommand(session, {
-              hostId: id,
-              type: 'block_input',
-              seconds: 5,
-            }),
-          ]);
-          if (shellRes.status === 'fulfilled' || agentRes.status === 'fulfilled') lockedAny += 1;
-        }
+        const results = await Promise.allSettled(
+          bulkSelectedIds.map(async (id) => {
+            const [shellRes, agentRes] = await Promise.allSettled([
+              sendHostPenalty({
+                token: session.accessToken,
+                endpointKey: session.endpointKey,
+                hostId: id,
+                seconds: 5,
+              }),
+              sendRemoteControlCommand(session, {
+                hostId: id,
+                type: 'block_input',
+                seconds: 5,
+              }),
+            ]);
+            return shellRes.status === 'fulfilled' || agentRes.status === 'fulfilled';
+          })
+        );
+        const lockedAny = results.filter(
+          (r) => r.status === 'fulfilled' && r.value
+        ).length;
         if (lockedAny === 0) {
           throw new Error('Не удалось заблокировать ни одну из выбранных станций.');
         }
       } else if (action === 'MONITOR_OFF_5S') {
-        let okCount = 0;
-        for (const id of bulkSelectedIds) {
-          try {
-            await sendRemoteControlCommand(session, {
+        const results = await Promise.allSettled(
+          bulkSelectedIds.map((id) =>
+            sendRemoteControlCommand(session, {
               hostId: id,
               type: 'monitor_off',
               seconds: 5,
-            });
-            okCount += 1;
-          } catch {
-            // Skip hosts without active agent
-          }
-        }
+            })
+          )
+        );
+        const okCount = results.filter((r) => r.status === 'fulfilled').length;
         if (okCount === 0) {
           throw new Error('Ни на одном из выбранных ПК не подключён агент ShellDeck.');
         }

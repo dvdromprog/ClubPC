@@ -30,8 +30,17 @@ export const VoiceModerationPanel: React.FC<VoiceModerationPanelProps> = ({
   const [eventsError, setEventsError] = useState('');
   const [actionFeedback, setActionFeedback] = useState('');
   const [busyEventId, setBusyEventId] = useState<string | null>(null);
+  const [pendingConfirm, setPendingConfirm] = useState<{
+    eventId: string;
+    action: 'warn' | 'end-session';
+  } | null>(null);
   const seenEventIdsRef = useRef<Set<string> | null>(null);
   const autoMonitorOffRef = useRef(autoMonitorOff);
+  const hostsRef = useRef(hosts);
+
+  useEffect(() => {
+    hostsRef.current = hosts;
+  }, [hosts]);
 
   useEffect(() => {
     autoMonitorOffRef.current = autoMonitorOff;
@@ -77,7 +86,7 @@ export const VoiceModerationPanel: React.FC<VoiceModerationPanelProps> = ({
                     seconds: 5,
                   }).then(() => {
                     if (active) {
-                      const host = hosts.find((item) => item.id === ev.hostId);
+                      const host = hostsRef.current.find((item) => item.id === ev.hostId);
                       setActionFeedback(
                         `Авто: монитор на ${host?.alias || `ПК #${ev.hostId}`} отключён на 5 сек после нарушения.`
                       );
@@ -110,7 +119,7 @@ export const VoiceModerationPanel: React.FC<VoiceModerationPanelProps> = ({
       active = false;
       window.clearInterval(timer);
     };
-  }, [session, hosts]);
+  }, [session]);
 
   const addWord = (event: React.FormEvent) => {
     event.preventDefault();
@@ -131,12 +140,8 @@ export const VoiceModerationPanel: React.FC<VoiceModerationPanelProps> = ({
     }
     const host = hosts.find((item) => item.id === event.hostId);
     const hostLabel = host?.alias || `ПК #${event.hostId}`;
-    const confirmation =
-      action === 'warn'
-        ? `Отправить предупреждение игроку на ${hostLabel}?`
-        : `Завершить текущую игровую сессию на ${hostLabel}? Это действие нельзя отменить.`;
-    if (!window.confirm(confirmation)) return;
 
+    setPendingConfirm(null);
     setBusyEventId(event.id);
     setActionFeedback('');
     try {
@@ -331,24 +336,56 @@ export const VoiceModerationPanel: React.FC<VoiceModerationPanelProps> = ({
                   <MonitorOff className="w-3.5 h-3.5" />
                   Монитор 5 сек
                 </button>
-                <button
-                  type="button"
-                  disabled={!session || busyEventId !== null}
-                  onClick={() => void handleEventAction(event, 'warn')}
-                  className="h-8 px-2.5 rounded-md border border-blue-200 dark:border-blue-800 text-blue-700 dark:text-blue-300 text-xs inline-flex items-center gap-1.5 disabled:opacity-50"
-                >
-                  <MessageSquareWarning className="w-3.5 h-3.5" />
-                  Предупредить
-                </button>
-                <button
-                  type="button"
-                  disabled={!session || busyEventId !== null}
-                  onClick={() => void handleEventAction(event, 'end-session')}
-                  className="h-8 px-2.5 rounded-md border border-red-200 dark:border-red-900 text-red-700 dark:text-red-300 text-xs inline-flex items-center gap-1.5 disabled:opacity-50"
-                >
-                  <XCircle className="w-3.5 h-3.5" />
-                  Завершить сессию
-                </button>
+                {pendingConfirm?.eventId === event.id ? (
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="text-[11px] font-medium text-slate-700 dark:text-slate-200 mr-1">
+                      {pendingConfirm.action === 'warn'
+                        ? 'Отправить предупреждение?'
+                        : 'Завершить сессию?'}
+                    </span>
+                    <button
+                      type="button"
+                      disabled={!session || busyEventId !== null}
+                      onClick={() => void handleEventAction(event, pendingConfirm.action)}
+                      className={`h-8 px-2.5 rounded-md text-xs font-medium text-white disabled:opacity-50 ${
+                        pendingConfirm.action === 'warn'
+                          ? 'bg-blue-600 hover:bg-blue-700'
+                          : 'bg-red-600 hover:bg-red-700'
+                      }`}
+                    >
+                      Подтвердить
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busyEventId !== null}
+                      onClick={() => setPendingConfirm(null)}
+                      className="h-8 px-2.5 rounded-md border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 text-xs"
+                    >
+                      Отмена
+                    </button>
+                  </div>
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      disabled={!session || busyEventId !== null}
+                      onClick={() => setPendingConfirm({eventId: event.id, action: 'warn'})}
+                      className="h-8 px-2.5 rounded-md border border-blue-200 dark:border-blue-800 text-blue-700 dark:text-blue-300 text-xs inline-flex items-center gap-1.5 disabled:opacity-50"
+                    >
+                      <MessageSquareWarning className="w-3.5 h-3.5" />
+                      Предупредить
+                    </button>
+                    <button
+                      type="button"
+                      disabled={!session || busyEventId !== null}
+                      onClick={() => setPendingConfirm({eventId: event.id, action: 'end-session'})}
+                      className="h-8 px-2.5 rounded-md border border-red-200 dark:border-red-900 text-red-700 dark:text-red-300 text-xs inline-flex items-center gap-1.5 disabled:opacity-50"
+                    >
+                      <XCircle className="w-3.5 h-3.5" />
+                      Завершить сессию
+                    </button>
+                  </>
+                )}
                 <button
                   type="button"
                   onClick={() => setDismissedEvents((current) => new Set(current).add(event.id))}
